@@ -8,8 +8,8 @@ Ideal para ler jogos, vídeos, sites, PDFs, programas e qualquer coisa que apare
 
 1. **Monitora** a janela do jogo selecionada quando você inicia o monitoramento
 2. **Lê o texto** em inglês com OCR (Tesseract)
-3. Um input do jogo, ou o botão **✨ Traduzir agora**, inicia uma captura e tradução
-4. **Mostra** a tradução numa janela separada, sempre por cima das outras
+3. Um input do jogo, ou o botão **✨ XDKKodificar**, inicia uma captura e tradução
+4. Mostra apenas a tradução como legenda manuscrita no topo do jogo; o painel principal pode ser minimizado
 
 ## O que você precisa instalar antes
 
@@ -34,15 +34,16 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
    - Abra o jogo e clique em **Selecionar janela**.
    - Opcionalmente, use **Área do diálogo** para limitar o OCR à caixa de texto.
    - Pressione **X** em qualquer momento ou clique em **✨ XDKKodificar** para traduzir agora.
-   - Clique em **▶ Monitorar** se também quiser que cliques dentro da janela do jogo traduzam automaticamente após 2 segundos.
-4. O atalho **X** funciona enquanto o app estiver aberto, mesmo com o monitoramento pausado.
+   - Clique em **▶ Monitorar** se quiser também traduzir após cliques na janela do jogo.
+   - Ao iniciar, o painel minimiza e a legenda acompanha o topo da janela selecionada. Clique em **⏸ Pausar** antes de restaurar o painel.
+4. A legenda some quando a janela do jogo perde o foco e reaparece quando ela volta. A margem superior pode ser ajustada no painel.
 5. Use **📋 Copiar tradução** para colar o texto onde quiser.
 
 ## Como gerar o .exe
 
 1. Rode o **`build_exe.bat`** (ele instala o PyInstaller sozinho).
 2. O executável vai aparecer em `dist\TradutorDeTela.exe`.
-3. Leve o `.exe` para qualquer PC com Windows — lembrando que o **Tesseract precisa estar instalado** nesse PC também, senão o app avisa que não achou o OCR.
+3. Este executável inclui a fonte demo **Handwriting Black Draft**, marcada para uso pessoal. Use-o somente para fins pessoais; redistribuição da fonte requer licença do autor. O Tesseract ainda precisa estar instalado no computador.
 
 ## Dicas para o OCR ler melhor
 

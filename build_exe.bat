@@ -20,7 +20,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
-pyinstaller --onefile --windowed --name TradutorDeTela --clean main.py
+pyinstaller --onefile --windowed --name TradutorDeTela --clean ^
+  --add-data "handwriting_black_draft\handwriting-black-draft_DEMO.otf;handwriting_black_draft" main.py
 
 echo.
 echo Pronto! O executavel esta em:

@@ -6,7 +6,7 @@ Como funciona:
   1. Captura a região da tela que você escolher (ou a tela inteira)
   2. Lê o texto em inglês com OCR (Tesseract)
   3. Traduz para PT-BR com o Google Tradutor (precisa de internet)
-  4. Mostra a tradução numa janela separada, sempre por cima
+  4. Mostra a tradução como legenda sobre a janela selecionada
 
 Dependências: mss, Pillow, pytesseract, deep-translator
 Além disso, precisa do Tesseract OCR instalado no Windows:
@@ -269,7 +269,7 @@ def gerar_diagnostico(app=None) -> Path:
 # --- Dependências com mensagem amigável (e registrada no log) ---
 try:
     import mss
-    from PIL import Image
+    from PIL import Image, ImageDraw, ImageFont, ImageTk
     import pytesseract
     # Só para o fallback MyMemory. O Google agora vai direto pelo
     # endpoint translate-pa (urllib, sem deep-translator), porque o
@@ -312,6 +312,19 @@ def limpar_texto(texto: str) -> str:
     texto = re.sub(r"\s*\n\s*", " ", texto)
     texto = re.sub(r"\s{2,}", " ", texto)
     return texto.strip()
+
+
+def obter_retangulo_janela(hwnd):
+    """Lê o retângulo de uma janela usando handles Win32 com tamanho correto."""
+    if not hwnd:
+        return None
+    user32 = ctypes.windll.user32
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+        return None
+    return rect
 
 
 def parecido(a: str, b: str) -> bool:
@@ -599,6 +612,21 @@ class TradutorDeTela:
         self.listener_teclado = None
         self.listener_mouse = None
         self.x_pressionado = False
+        self.overlay = None
+        self.overlay_label = None
+        self.overlay_photo = None
+        self.overlay_text = ""
+        self.overlay_after_id = None
+        self.overlay_capture_excluded = False
+        self.overlay_visible = False
+        self.overlay_screen_rect = None
+        self.overlay_geometry = None
+        self.overlay_rendered_width = 0
+        self.overlay_key_color = "#ff00ff"
+        self.margem_legenda = tk.IntVar(value=5)
+        self.fonte_legenda = (Path(getattr(sys, "_MEIPASS", PASTA_APP)) /
+                              "handwriting_black_draft" /
+                              "handwriting-black-draft_DEMO.otf")
         self.evento_input = threading.Event()
         self.prazo_captura = 0.0
         self.idioma_destino = tk.StringVar(value="portuguese")
@@ -709,6 +737,15 @@ class TradutorDeTela:
         self.mostrar_original = tk.BooleanVar(value=True)
         ttk.Checkbutton(opcoes, text="Mostrar original", variable=self.mostrar_original,
                         command=self._alternar_original).pack(side="left", padx=(10, 0))
+
+        ajuste_legenda = ttk.Frame(self.root, padding=(12, 0, 12, 8))
+        ajuste_legenda.pack(fill="x")
+        ttk.Label(ajuste_legenda, text="Margem superior da legenda:").pack(side="left")
+        ttk.Scale(ajuste_legenda, from_=0, to=20, variable=self.margem_legenda,
+                  orient="horizontal", length=140).pack(side="left", padx=6)
+        self.lbl_margem_legenda = ttk.Label(ajuste_legenda, text="5%")
+        self.lbl_margem_legenda.pack(side="left")
+        self.margem_legenda.trace_add("write", self._margem_legenda_alterada)
 
         # Status / região
         self.lbl_status = ttk.Label(
@@ -883,10 +920,10 @@ class TradutorDeTela:
     def _ao_escolher_area(self, regiao):
         self.regiao = regiao
         if self.janela_alvo:
-            rect = wintypes.RECT()
-            ctypes.windll.user32.GetWindowRect(self.janela_alvo, ctypes.byref(rect))
-            self.regiao_relativa = (regiao["left"] - rect.left, regiao["top"] - rect.top,
-                                    regiao["width"], regiao["height"])
+            rect = obter_retangulo_janela(self.janela_alvo)
+            if rect:
+                self.regiao_relativa = (regiao["left"] - rect.left, regiao["top"] - rect.top,
+                                        regiao["width"], regiao["height"])
         self.lbl_status.config(
             text=f"● Pronto — iniciar monitoramento ou traduzir agora  •  Região: {regiao['width']}×{regiao['height']} em ({regiao['left']}, {regiao['top']})"
         )
@@ -904,7 +941,10 @@ class TradutorDeTela:
         self.lbl_status.config(text="● Pronto — iniciar monitoramento ou traduzir agora  •  Região: tela inteira")
 
     def _validar_janela_alvo(self) -> bool:
-        if not self.janela_alvo or not ctypes.windll.user32.IsWindow(self.janela_alvo):
+        user32 = ctypes.windll.user32
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        if not self.janela_alvo or not user32.IsWindow(wintypes.HWND(self.janela_alvo)):
             messagebox.showwarning("Selecione o jogo", "Selecione a janela da visual novel antes de continuar.")
             return False
         try:
@@ -942,6 +982,7 @@ class TradutorDeTela:
         self.btn_parar.config(state="normal")
         self.lbl_status.config(text="● Monitorando cliques — X continua ativo globalmente…")
         logger.info("Monitoramento de inputs iniciado | janela=%s", self.titulo_janela)
+        self.root.iconify()
 
     def xdkkodificar(self):
         """Traduz uma vez agora, sem exigir que o monitoramento esteja ativo."""
@@ -997,11 +1038,23 @@ class TradutorDeTela:
                 listener.stop()
         self.listener_teclado = None
         self.listener_mouse = None
+        if self.overlay_after_id is not None:
+            try:
+                self.root.after_cancel(self.overlay_after_id)
+            except tk.TclError:
+                pass
+            self.overlay_after_id = None
+        if self.overlay is not None:
+            try:
+                self.overlay.destroy()
+            except tk.TclError:
+                pass
+            self.overlay = None
 
     def _clique(self, x, y, botao, pressionado):
         if not pressionado or botao != mouse.Button.left: return
-        rect = wintypes.RECT()
-        if ctypes.windll.user32.GetWindowRect(self.janela_alvo, ctypes.byref(rect)) and rect.left <= x < rect.right and rect.top <= y < rect.bottom:
+        rect = obter_retangulo_janela(self.janela_alvo)
+        if rect and rect.left <= x < rect.right and rect.top <= y < rect.bottom:
             self._registrar_input()
 
     def _registrar_input(self):
@@ -1022,14 +1075,18 @@ class TradutorDeTela:
             widget.delete("1.0", "end")
             widget.config(state="disabled")
         self._reset_estado_traducao()
+        self.overlay_text = ""
+        if self.overlay is not None and self.overlay_visible:
+            self.overlay.withdraw()
+            self.overlay_visible = False
         logger.debug("Textos limpos pelo usuário")
 
     # ---------------- Captura + OCR + Tradução ----------------
     def _capturar(self):
         try:
             with mss.mss() as sct:
-                rect = wintypes.RECT()
-                if not ctypes.windll.user32.GetWindowRect(self.janela_alvo, ctypes.byref(rect)):
+                rect = obter_retangulo_janela(self.janela_alvo)
+                if not rect:
                     raise RuntimeError("Não foi possível obter a posição da janela do jogo")
                 if self.regiao_relativa:
                     dx, dy, largura, altura = self.regiao_relativa
@@ -1040,6 +1097,19 @@ class TradutorDeTela:
                                "width": rect.right-rect.left, "height": rect.bottom-rect.top}
                 captura = sct.grab(monitor)
                 imagem = Image.frombytes("RGB", captura.size, captura.bgra, "raw", "BGRX")
+                if (not self.overlay_capture_excluded and self.overlay_visible
+                        and self.overlay_screen_rect):
+                    ox, oy, ow, oh = self.overlay_screen_rect
+                    left = max(ox, monitor["left"])
+                    top = max(oy, monitor["top"])
+                    right = min(ox + ow, monitor["left"] + monitor["width"])
+                    bottom = min(oy + oh, monitor["top"] + monitor["height"])
+                    if right > left and bottom > top:
+                        ImageDraw.Draw(imagem).rectangle(
+                            (left-monitor["left"], top-monitor["top"],
+                             right-monitor["left"]-1, bottom-monitor["top"]-1),
+                            fill=(0, 0, 0),
+                        )
                 logger.debug("Captura OK: %sx%s | região=%s", captura.width, captura.height, monitor)
                 return imagem
         except Exception:
@@ -1257,7 +1327,225 @@ class TradutorDeTela:
             self.txt_original.delete("1.0", "end")
             self.txt_original.insert("1.0", original)
             self.txt_original.config(state="disabled")
+            try:
+                self._mostrar_overlay(traducao)
+            except Exception:
+                logger.exception("Falha ao atualizar legenda com a nova tradução")
         self.root.after(0, _atualizar)
+
+    def _margem_legenda_alterada(self, *_args):
+        margem = int(float(self.margem_legenda.get()))
+        self.lbl_margem_legenda.config(text=f"{margem}%")
+        if self.overlay_text:
+            self._posicionar_overlay()
+
+    def _mostrar_overlay(self, texto: str):
+        self.overlay_text = texto
+        if self.overlay is None:
+            self._criar_overlay()
+        if self.overlay is None:
+            logger.error("Legenda não foi criada; tradução recebida (%d caracteres)", len(texto))
+            return
+        self._renderizar_overlay(force=True)
+        self._posicionar_overlay()
+        logger.info("Legenda atualizada com a tradução mais recente (%d caracteres)", len(texto))
+        if self.overlay_after_id is None:
+            self.overlay_after_id = self.root.after(100, self._acompanhar_janela_overlay)
+
+    def _criar_overlay(self):
+        self.overlay = tk.Toplevel(self.root)
+        self.overlay.withdraw()
+        self.overlay.overrideredirect(True)
+        self.overlay.configure(bg=self.overlay_key_color)
+        self.overlay.attributes("-topmost", True)
+        try:
+            self.overlay.attributes("-transparentcolor", self.overlay_key_color)
+        except tk.TclError:
+            logger.exception("Tk não oferece transparência por cor-chave; overlay desligado")
+            self.overlay.destroy()
+            self.overlay = None
+            return
+
+        self.overlay_label = tk.Label(
+            self.overlay, bg=self.overlay_key_color, bd=0, highlightthickness=0)
+        self.overlay_label.pack()
+        self.overlay.update_idletasks()
+
+        user32 = ctypes.windll.user32
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        hwnd_widget = wintypes.HWND(self.overlay.winfo_id())
+        hwnd = user32.GetAncestor(hwnd_widget, 2) or hwnd_widget
+        self.overlay_hwnd = hwnd
+        try:
+            get_style = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            set_style = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            get_style.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_style.restype = ctypes.c_ssize_t
+            set_style.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_style.restype = ctypes.c_ssize_t
+            ex_style = get_style(hwnd, -20)
+            # Layered + transparent + no-activate: cliques passam ao jogo.
+            set_style(hwnd, -20, ex_style | 0x00080000 | 0x00000020 | 0x08000000)
+            # Reaplica a cor-chave depois de definir WS_EX_LAYERED. O Tk pode
+            # definir essa opção antes da criação final do HWND, deixando o
+            # fundo magenta visível em algumas versões do Windows/Tk.
+            user32.SetLayeredWindowAttributes.argtypes = [
+                wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+            user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+            cor_chave = 0x00FF00FF  # COLORREF de #ff00ff (magenta)
+            if not user32.SetLayeredWindowAttributes(hwnd, cor_chave, 0, 0x00000001):
+                logger.error("Windows recusou a transparência pela cor-chave do overlay")
+        except Exception:
+            logger.exception("Não consegui ativar o modo click-through do overlay")
+
+        try:
+            excluir = user32.SetWindowDisplayAffinity
+            excluir.argtypes = [wintypes.HWND, wintypes.DWORD]
+            excluir.restype = wintypes.BOOL
+            self.overlay_capture_excluded = bool(excluir(hwnd, 0x00000011))
+            if self.overlay_capture_excluded:
+                logger.info("Overlay excluído da captura de tela (WDA_EXCLUDEFROMCAPTURE)")
+            else:
+                logger.warning("Windows não excluiu o overlay da captura; o OCR vai mascarar sua área")
+        except Exception:
+            logger.warning("Não consegui excluir overlay da captura; o OCR vai mascarar sua área", exc_info=True)
+            self.overlay_capture_excluded = False
+
+    def _quebrar_legenda(self, texto: str, fonte, largura_maxima: int) -> str:
+        medidor = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        linhas = []
+        atual = ""
+        for palavra in texto.split():
+            candidato = f"{atual} {palavra}".strip()
+            if medidor.textlength(candidato, font=fonte) <= largura_maxima:
+                atual = candidato
+                continue
+            if atual:
+                linhas.append(atual)
+            if medidor.textlength(palavra, font=fonte) <= largura_maxima:
+                atual = palavra
+            else:
+                pedaço = ""
+                for caractere in palavra:
+                    if medidor.textlength(pedaço + caractere, font=fonte) > largura_maxima and pedaço:
+                        linhas.append(pedaço)
+                        pedaço = caractere
+                    else:
+                        pedaço += caractere
+                atual = pedaço
+        if atual:
+            linhas.append(atual)
+        return "\n".join(linhas)
+
+    def _renderizar_overlay(self, largura_janela: int | None = None, force: bool = False):
+        if self.overlay is None or not self.overlay_text:
+            return
+        largura_janela = largura_janela or 1200
+        if not force and largura_janela == self.overlay_rendered_width:
+            return
+        largura_disponivel = max(240, int((largura_janela or 1200) * 0.88))
+        tamanho_fonte = max(24, min(56, round(largura_disponivel * 0.038)))
+        try:
+            fonte = ImageFont.truetype(str(self.fonte_legenda), tamanho_fonte)
+        except Exception:
+            logger.error("Fonte Handwriting Black Draft não abriu: %s", self.fonte_legenda, exc_info=True)
+            fonte = ImageFont.truetype("arial.ttf", tamanho_fonte)
+        largura_texto_max = largura_disponivel - 36
+        texto = self._quebrar_legenda(self.overlay_text, fonte, largura_texto_max)
+        medidor = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        caixa = medidor.multiline_textbbox((0, 0), texto, font=fonte,
+                                           spacing=6, align="center", stroke_width=3)
+        padding_x, padding_y = 18, 12
+        largura = caixa[2] - caixa[0] + padding_x * 2
+        altura = caixa[3] - caixa[1] + padding_y * 2
+        imagem = Image.new("RGB", (largura, altura), self.overlay_key_color)
+        desenho = ImageDraw.Draw(imagem)
+        desenho.multiline_text(
+            (padding_x - caixa[0], padding_y - caixa[1]), texto,
+            font=fonte, fill="white", spacing=6, align="center",
+            stroke_width=3, stroke_fill="#111111",
+        )
+        self.overlay_photo = ImageTk.PhotoImage(imagem)
+        self.overlay_render_image = imagem.copy()
+        self.overlay_label.configure(image=self.overlay_photo)
+        self.overlay_label.image = self.overlay_photo
+        self.overlay_size = (largura, altura)
+        self.overlay_rendered_width = largura_janela
+        self.overlay.update_idletasks()
+
+    def _retangulo_cliente_jogo(self):
+        if not self.janela_alvo:
+            return None
+        rect = wintypes.RECT()
+        ponto = wintypes.POINT(0, 0)
+        user32 = ctypes.windll.user32
+        hwnd = wintypes.HWND(self.janela_alvo)
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetClientRect.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
+        if not user32.IsWindow(hwnd):
+            return None
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            return None
+        if not user32.ClientToScreen(hwnd, ctypes.byref(ponto)):
+            return None
+        return ponto.x, ponto.y, rect.right - rect.left, rect.bottom - rect.top
+
+    def _janela_jogo_em_primeiro_plano(self) -> bool:
+        if not self.janela_alvo:
+            return False
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        foreground = user32.GetForegroundWindow()
+        raiz = user32.GetAncestor(foreground, 2) or foreground
+        return int(raiz) == int(self.janela_alvo)
+
+    def _posicionar_overlay(self):
+        if self.overlay is None or not self.overlay_text:
+            return
+        cliente = self._retangulo_cliente_jogo()
+        if not cliente:
+            if self.overlay_visible:
+                self.overlay.withdraw()
+                self.overlay_visible = False
+            return
+        x_janela, y_janela, largura_janela, altura_janela = cliente
+        if not self._janela_jogo_em_primeiro_plano():
+            if self.overlay_visible:
+                self.overlay.withdraw()
+                self.overlay_visible = False
+            return
+        self._renderizar_overlay(largura_janela)
+        largura, altura = self.overlay_size
+        x = x_janela + max(0, (largura_janela - largura) // 2)
+        y = y_janela + round(altura_janela * int(float(self.margem_legenda.get())) / 100)
+        nova_geometria = (largura, altura, x, y)
+        if nova_geometria != self.overlay_geometry:
+            self.overlay.geometry(f"{largura}x{altura}{x:+d}{y:+d}")
+            self.overlay_geometry = nova_geometria
+        self.overlay_screen_rect = (x, y, largura, altura)
+        # Iconificar a janela principal também pode ocultar Toplevels no Windows.
+        # Revalida a visibilidade real em cada ciclo para restaurar a legenda.
+        if not self.overlay_visible or not self.overlay.winfo_viewable():
+            self.overlay.deiconify()
+            self.overlay_visible = True
+        self.overlay.attributes("-topmost", True)
+
+    def _acompanhar_janela_overlay(self):
+        self.overlay_after_id = None
+        if self.overlay is not None and self.overlay_text:
+            try:
+                self._posicionar_overlay()
+            except Exception:
+                logger.exception("Falha ao posicionar legenda sobre o jogo")
+            self.overlay_after_id = self.root.after(100, self._acompanhar_janela_overlay)
 
     def _loop(self):
         logger.info("Loop iniciado")
