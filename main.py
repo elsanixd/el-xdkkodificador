@@ -598,6 +598,7 @@ class TradutorDeTela:
         self.regiao_relativa = None
         self.listener_teclado = None
         self.listener_mouse = None
+        self.x_pressionado = False
         self.evento_input = threading.Event()
         self.prazo_captura = 0.0
         self.idioma_destino = tk.StringVar(value="portuguese")
@@ -644,6 +645,15 @@ class TradutorDeTela:
 
         logger.info("Interface criada | modo visual novel | atraso após input: 2s")
         self._montar_interface()
+        # Atalho global ativo durante toda a vida do app, mesmo sem monitorar.
+        try:
+            self.listener_teclado = keyboard.Listener(
+                on_press=self._tecla, on_release=self._tecla_soltar)
+            self.listener_teclado.start()
+            logger.info("Atalho global X ativado para chamar XDKKodificar")
+        except Exception:
+            self.listener_teclado = None
+            logger.exception("Não consegui iniciar o atalho global X")
 
     # ---------------- Interface ----------------
     def _montar_interface(self):
@@ -659,7 +669,7 @@ class TradutorDeTela:
         ttk.Label(topo, text="🌐  Tradutor de Tela", font=("Segoe UI", 16, "bold")).pack(anchor="w")
         ttk.Label(
             topo,
-            text="Lê e traduz o diálogo ao pressionar Espaço, clicar no jogo ou pedir tradução manual.",
+            text="Pressione X em qualquer momento para traduzir; o monitoramento de cliques é opcional.",
             font=("Segoe UI", 10), foreground="#555",
         ).pack(anchor="w", pady=(2, 0))
 
@@ -917,22 +927,20 @@ class TradutorDeTela:
         return True
 
     def iniciar(self):
-        """Arma os listeners globais; só inputs do jogo solicitam tradução."""
+        """Arma o listener de cliques dentro do jogo; X já fica globalmente ativo."""
         if self.rodando:
             return
         if not self._validar_janela_alvo():
             return
         self.rodando = True
         self.evento_input.clear()
-        self.listener_teclado = keyboard.Listener(on_press=self._tecla)
         self.listener_mouse = mouse.Listener(on_click=self._clique)
-        self.listener_teclado.start()
         self.listener_mouse.start()
         self.thread = threading.Thread(target=self._loop, daemon=True, name="LoopTraducao")
         self.thread.start()
         self.btn_iniciar.config(state="disabled")
         self.btn_parar.config(state="normal")
-        self.lbl_status.config(text="● Monitorando — pressione Espaço ou clique no jogo…")
+        self.lbl_status.config(text="● Monitorando cliques — X continua ativo globalmente…")
         logger.info("Monitoramento de inputs iniciado | janela=%s", self.titulo_janela)
 
     def xdkkodificar(self):
@@ -949,9 +957,9 @@ class TradutorDeTela:
             return
         self.rodando = False
         self.evento_input.set()
-        for listener in (self.listener_teclado, self.listener_mouse):
-            if listener:
-                listener.stop()
+        if self.listener_mouse:
+            self.listener_mouse.stop()
+            self.listener_mouse = None
         self.btn_iniciar.config(state="normal")
         self.btn_parar.config(state="disabled")
         regiao_txt = "tela inteira" if self.regiao is None else f"{self.regiao['width']}×{self.regiao['height']}"
@@ -971,8 +979,24 @@ class TradutorDeTela:
                          name="TraducaoManual").start()
 
     def _tecla(self, tecla):
-        if tecla == keyboard.Key.space and ctypes.windll.user32.GetForegroundWindow() == self.janela_alvo:
-            self._registrar_input()
+        caractere = getattr(tecla, "char", None)
+        if caractere and caractere.lower() == "x" and not self.x_pressionado:
+            self.x_pressionado = True
+            logger.info("Atalho global X pressionado; chamando XDKKodificar")
+            self.root.after(0, self.xdkkodificar)
+
+    def _tecla_soltar(self, tecla):
+        caractere = getattr(tecla, "char", None)
+        if caractere and caractere.lower() == "x":
+            self.x_pressionado = False
+
+    def encerrar_listeners(self):
+        """Encerra hooks globais ao fechar a aplicação."""
+        for listener in (self.listener_teclado, self.listener_mouse):
+            if listener:
+                listener.stop()
+        self.listener_teclado = None
+        self.listener_mouse = None
 
     def _clique(self, x, y, botao, pressionado):
         if not pressionado or botao != mouse.Button.left: return
@@ -1279,6 +1303,7 @@ def main():
         logger.info("Aplicativo fechado pelo usuário")
         try:
             app.parar()
+            app.encerrar_listeners()
         except Exception:
             logger.error("Erro ao parar na saída", exc_info=True)
         root.destroy()
