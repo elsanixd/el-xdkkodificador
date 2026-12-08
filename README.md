@@ -1,12 +1,12 @@
 # Tradutor de Tela — Inglês → Português Brasileiro (El XDKKodificador)
 
-Um aplicativo para **Windows 10 / 11** que lê o texto em inglês que aparece na sua tela e mostra a tradução em português numa janela separada — **só quando você clica no botão XDKKodificar**. Não há mais tradução automática em loop.
+Um aplicativo para **Windows 10 / 11** que lê diálogos de visual novels e mostra a tradução numa janela separada.
 
 Ideal para ler jogos, vídeos, sites, PDFs, programas e qualquer coisa que apareça na tela — sem precisar copiar e colar no tradutor.
 
 ## Como funciona
 
-1. **Captura** a região da tela que você escolher (ou a tela inteira)
+1. **Monitora** a janela do jogo selecionada e captura a área do diálogo
 2. **Lê o texto** em inglês com OCR (Tesseract)
 3. Você clica em **✨ XDKKodificar** — aí ele **traduz** para PT-BR, com 1 pedido só
 4. **Mostra** a tradução numa janela separada, sempre por cima das outras
@@ -31,10 +31,10 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 2. Clique duas vezes em **`instalar_e_rodar.bat`**.
    Ele instala as dependências sozinho e abre o aplicativo.
 3. No aplicativo:
-   - Clique em **🖱 Selecionar área** e arraste o mouse sobre a parte da tela que tem o texto em inglês — por exemplo, a legenda de um vídeo ou a janela de um jogo.
-   - Ou clique em **🖥 Tela inteira** para traduzir tudo.
-   - Clique em **✨ XDKKodificar** sempre que quiser traduzir o que está na tela agora.
-4. A tradução aparece na janela. Nada é traduzido sozinho: cada clique é 1 captura + 1 OCR + 1 tradução.
+   - Abra o jogo e clique em **Selecionar janela**.
+   - Opcionalmente, use **Área do diálogo** para limitar o OCR à caixa de texto.
+   - Escolha o idioma de destino e clique em **Iniciar**.
+4. Pressione **Espaço** com o jogo ativo ou clique dentro da janela do jogo. O app espera 2 segundos após o último input e então lê e traduz o diálogo.
 5. Use **📋 Copiar tradução** para colar o texto onde quiser.
 
 ## Como gerar o .exe
@@ -66,8 +66,8 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 - `mss` — captura de tela rápida
 - `Pillow` — processamento da imagem para o OCR
 - `pytesseract` — leitura de texto (OCR)
-- `deep-translator` — só para o fallback MyMemory (precisa de internet)
-- tradução principal por `urllib` (só Python): Google-PA, Microsoft e DeepL opcional
+- `deep-translator` — tradução via Google Tradutor (precisa de internet)
+- `pynput` — detecção de espaço e cliques
 
 ## Logs — como achar um erro
 
@@ -104,14 +104,5 @@ Era o bug corrigido em 08/12/2026: o app fazia 1 pedido ao Google por frase, em 
 Correção do Luna (08/12/2026): agora só traduz quando você clica em **XDKKodificar** (1 pedido por clique), pelo endpoint Google-PA (`translate-pa.googleapis.com`), com 1 pedido por texto, nunca por frase; se o Google limitar, backoff de 30s→300s e fallbacks em cadeia (Microsoft grátis, depois MyMemory com os nomes de língua corrigidos: `english` → `portuguese brazil`). Nunca guarda falha no cache. O status diz o motivo certo: “Google limitou (429)” é diferente de “Sem internet”.
 Se aparecer “Google limitou”, clique de novo depois do tempo do backoff — os fallbacks já tentam sozinhos no mesmo clique. Se ficar por minutos, veja o log.
 
-## Provedores de tradução (ideias do Luna Translator)
-
-Ideias inspiradas no [LunaTranslator](https://github.com/HIllya51/LunaTranslator) (GPLv3), **reescritas aqui com código próprio** — nenhum código dele foi copiado. Atribuição: as ideias de endpoint Google-PA, fila com intervalo forçado, descarte de pedido velho e fallbacks em cadeia vieram da leitura do código dele.
-
-Ordem por clique:
-1. **DeepL oficial (opcional)** — só se a variável de ambiente `DEEPL_AUTH_KEY` estiver definida no Windows (conta grátis: 500 mil caracteres/mês, `api-free.deepl.com`).
-2. **Google-PA** — endpoint `translate-pa.googleapis.com/v1/translateHtml`, o mesmo do site translate.google.com. Usa uma chave pública compartilhada do cliente web do Google; pode ser limitada, por isso há fallbacks.
-3. **Microsoft grátis** — `api.cognitive.microsofttranslator.com`, com assinatura HMAC do app Android (chave pública no código do Luna).
-4. **MyMemory** — via `deep-translator`, com os nomes corretos `english` → `portuguese brazil` (o bug era usar `en`/`pt`, que deixava o fallback morto desde a abertura).
-
-Testado em 08/12/2026 a partir deste ambiente: Google-PA e Microsoft traduziram “Hello world, how are you today?” corretamente para PT-BR; MyMemory falhou com `TooManyRequests` nesse teste — é o último fallback, e os dois primeiros já estavam funcionando.
+**O app traduz devagar**
+Selecione apenas a caixa de diálogo para reduzir o tempo de OCR. A leitura começa 2 segundos após o último espaço/clique elegível.
