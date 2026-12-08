@@ -406,7 +406,9 @@ class TradutorDeTela:
         self.tradutor = GoogleTranslator(source="en", target="pt")
         try:
             # Fallback gratuito (MyMemory) para quando o Google bloquear.
-            self.tradutor_fallback = MyMemoryTranslator(source="en", target="pt")
+            # MyMemory usa nomes de idioma e variantes regionais, não os
+            # códigos curtos "en"/"pt" aceitos pelo GoogleTranslator.
+            self.tradutor_fallback = MyMemoryTranslator(source="english", target="portuguese brazil")
         except Exception:
             logger.warning("Não consegui criar o tradutor fallback (MyMemory)", exc_info=True)
             self.tradutor_fallback = None
@@ -470,7 +472,7 @@ class TradutorDeTela:
         idiomas = GoogleTranslator(source="en", target="pt").get_supported_languages(as_dict=True)
         self.idiomas_codigos = {nome.title(): codigo for nome, codigo in idiomas.items()}
         self.combo_idioma = ttk.Combobox(opcoes, state="readonly", width=18, values=sorted(self.idiomas_codigos))
-        self.combo_idioma.set("Portuguese")
+        self.combo_idioma.set("Portuguese Brazil")
         self.combo_idioma.pack(side="left", padx=6)
         self.combo_idioma.bind("<<ComboboxSelected>>", self._alterar_idioma)
 
@@ -643,8 +645,11 @@ class TradutorDeTela:
         codigo = self.idiomas_codigos.get(nome)
         if codigo:
             self.tradutor = GoogleTranslator(source="en", target=codigo)
-            try: self.tradutor_fallback = MyMemoryTranslator(source="en", target=codigo)
-            except Exception: self.tradutor_fallback = None
+            try:
+                self.tradutor_fallback = MyMemoryTranslator(source="english", target=nome.lower())
+            except Exception:
+                logger.warning("MyMemory não suporta o idioma de destino %s; fallback desativado", nome, exc_info=True)
+                self.tradutor_fallback = None
             self.cache_traducao.clear(); self._reset_estado_traducao()
 
     def selecionar_area(self):
@@ -862,39 +867,38 @@ class TradutorDeTela:
             self.ultimo_provedor = "cache"
             return resultado
 
-        # Backoff do Google ainda ativo: nem tenta, espera passar.
         agora = time.time()
-        if agora < self.backoff_ate:
+        google_em_backoff = agora < self.backoff_ate
+        eh_limite = False
+        if google_em_backoff:
             restante = int(self.backoff_ate - agora)
-            logger.warning("Google em backoff, faltam %ds — tradução adiada (sem novo pedido)", restante)
-            return None
+            logger.info("Google em backoff por mais %ds — tentando MyMemory", restante)
 
-        # 1) Google, em lote.
-        try:
-            lote = self._traduzir_lote(self.tradutor, faltantes, "Google")
-            if lote is not None:
-                for idx, trad in zip(indices_faltantes, lote):
-                    traduzidas[idx] = trad
-                    self.cache_traducao[frases[idx]] = trad
-                resultado = " ".join(traduzidas)
-                self.cache_traducao[texto] = resultado
-                self.backoff_segundos = 5
-                self.traducoes_falhas_seguidas = 0
-                self.ultimo_provedor = "Google"
-                logger.info("Traduzido via Google em lote: %d frase(s), %d caracteres",
-                            len(faltantes), len(texto))
-                return resultado
-            raise RuntimeError("Google devolveu lote inválido/vazio")
-        except Exception as e:
-            eh_limite = _eh_rate_limit(e)
-            logger.warning("Google falhou (%s): %s: %s",
-                           "rate limit" if eh_limite else "erro", type(e).__name__, e,
-                           exc_info=True)
-            if eh_limite:
-                # Backoff exponencial: 5, 10, 20, 40, 60 s.
-                self.backoff_ate = time.time() + self.backoff_segundos
-                logger.warning("Backoff do Google ativado por %ds", self.backoff_segundos)
-                self.backoff_segundos = min(self.backoff_segundos * 2, 60)
+        if not google_em_backoff:
+            try:
+                lote = self._traduzir_lote(self.tradutor, faltantes, "Google")
+                if lote is not None:
+                    for idx, trad in zip(indices_faltantes, lote):
+                        traduzidas[idx] = trad
+                        self.cache_traducao[frases[idx]] = trad
+                    resultado = " ".join(traduzidas)
+                    self.cache_traducao[texto] = resultado
+                    self.backoff_segundos = 5
+                    self.traducoes_falhas_seguidas = 0
+                    self.ultimo_provedor = "Google"
+                    logger.info("Traduzido via Google em lote: %d frase(s), %d caracteres",
+                                len(faltantes), len(texto))
+                    return resultado
+                raise RuntimeError("Google devolveu lote inválido/vazio")
+            except Exception as e:
+                eh_limite = _eh_rate_limit(e)
+                logger.warning("Google falhou (%s): %s: %s",
+                               "rate limit" if eh_limite else "erro", type(e).__name__, e,
+                               exc_info=True)
+                if eh_limite:
+                    self.backoff_ate = time.time() + self.backoff_segundos
+                    logger.warning("Backoff do Google ativado por %ds", self.backoff_segundos)
+                    self.backoff_segundos = min(self.backoff_segundos * 2, 60)
 
         # 2) Fallback MyMemory, também em lote (1 pedido só).
         if self.tradutor_fallback is not None:
@@ -919,7 +923,7 @@ class TradutorDeTela:
         # inglês como tradução. O loop vai tentar de novo quando o
         # backoff passar, e o texto continua pendente.
         self.traducoes_falhas_seguidas += 1
-        if not eh_limite:
+        if not eh_limite and not google_em_backoff:
             # Erro genérico (internet, etc.): espera curta antes de retentar.
             self.backoff_ate = time.time() + 5
         logger.warning("Tradução indisponível no momento (falha nº %d) — nada foi guardado no cache",
