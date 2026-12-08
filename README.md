@@ -1,6 +1,6 @@
-# Tradutor de Tela — Inglês → Português Brasileiro em tempo real
+# Tradutor de Tela — Inglês → Português Brasileiro (El XDKKodificador)
 
-Um aplicativo para **Windows 10 / 11** que lê o texto em inglês que aparece na sua tela e mostra a tradução em português numa janela separada, em tempo real.
+Um aplicativo para **Windows 10 / 11** que lê o texto em inglês que aparece na sua tela e mostra a tradução em português numa janela separada — **só quando você clica no botão XDKKodificar**. Não há mais tradução automática em loop.
 
 Ideal para ler jogos, vídeos, sites, PDFs, programas e qualquer coisa que apareça na tela — sem precisar copiar e colar no tradutor.
 
@@ -8,7 +8,7 @@ Ideal para ler jogos, vídeos, sites, PDFs, programas e qualquer coisa que apare
 
 1. **Captura** a região da tela que você escolher (ou a tela inteira)
 2. **Lê o texto** em inglês com OCR (Tesseract)
-3. **Traduz** para PT-BR com o Google Tradutor
+3. Você clica em **✨ XDKKodificar** — aí ele **traduz** para PT-BR, com 1 pedido só
 4. **Mostra** a tradução numa janela separada, sempre por cima das outras
 
 ## O que você precisa instalar antes
@@ -33,8 +33,8 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 3. No aplicativo:
    - Clique em **🖱 Selecionar área** e arraste o mouse sobre a parte da tela que tem o texto em inglês — por exemplo, a legenda de um vídeo ou a janela de um jogo.
    - Ou clique em **🖥 Tela inteira** para traduzir tudo.
-   - Clique em **▶ Iniciar**.
-4. A tradução aparece na janela, atualizando sozinha a cada 2 segundos (você pode mudar o intervalo com o controle deslizante).
+   - Clique em **✨ XDKKodificar** sempre que quiser traduzir o que está na tela agora.
+4. A tradução aparece na janela. Nada é traduzido sozinho: cada clique é 1 captura + 1 OCR + 1 tradução.
 5. Use **📋 Copiar tradução** para colar o texto onde quiser.
 
 ## Como gerar o .exe
@@ -48,7 +48,8 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 - Selecione só a área com o texto, em vez da tela inteira — fica mais rápido e mais preciso.
 - Texto com contraste bom (letra escura em fundo claro, ou o inverso) é lido melhor.
 - Fonte muito pequena pode falhar — aumente o zoom do programa/jogo se der.
-- Se a tradução ficar parada, é porque o texto na tela não mudou. O app só retraduz quando o texto muda.
+- Se clicar de novo com o mesmo texto na tela, a tradução vem do cache, sem novo pedido.
+- Se o texto mudar enquanto ele traduz, a tradução velha é descartada — clique em XDKKodificar de novo.
 
 ## Arquivos
 
@@ -65,7 +66,8 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 - `mss` — captura de tela rápida
 - `Pillow` — processamento da imagem para o OCR
 - `pytesseract` — leitura de texto (OCR)
-- `deep-translator` — tradução via Google Tradutor (precisa de internet)
+- `deep-translator` — só para o fallback MyMemory (precisa de internet)
+- tradução principal por `urllib` (só Python): Google-PA, Microsoft e DeepL opcional
 
 ## Logs — como achar um erro
 
@@ -75,9 +77,9 @@ O arquivo gira sozinho: no máximo 2 MB por arquivo, 5 arquivos antigos guardado
 No aplicativo, no rodapé, tem dois botões novos:
 
 - **📄 Abrir log** — abre uma janela com o log completo, com botões para atualizar, copiar tudo, abrir a pasta e limpar o log.
-- **🐞 Diagnóstico** — gera `logs/diagnostico.txt` e copia o conteúdo. Esse arquivo já tem a versão do Python, do Windows, do Tesseract, das bibliotecas, a configuração atual (região, intervalo) e as últimas 80 linhas do log. É só colar (Ctrl+V) quando for pedir ajuda.
+- **🐞 Diagnóstico** — gera `logs/diagnostico.txt` e copia o conteúdo. Esse arquivo já tem a versão do Python, do Windows, do Tesseract, das bibliotecas, a configuração atual (região, provedores) e as últimas 80 linhas do log. É só colar (Ctrl+V) quando for pedir ajuda.
 
-Se o app parar sozinho, provavelmente foram 5 erros seguidos — ele pausa para não ficar em loop e avisa. O motivo completo está no log.
+Se der erro num clique, o motivo completo está no log. O app não fica tentando sozinho.
 
 Para um log ainda mais detalhado, rode pelo terminal:
 ```
@@ -99,8 +101,17 @@ pip install -r requirements.txt
 
 **Tradução não aparece / aparece o texto em inglês**
 Era o bug corrigido em 08/12/2026: o app fazia 1 pedido ao Google por frase, em rajada, e retraduzia a mesma tela a cada 2 s por causa de 1-2 letras variando no OCR — o Google bloqueava com `TooManyRequests` e o app guardava o inglês no cache como se fosse a tradução.
-Agora ele faz 1 pedido em lote por texto, só traduz texto estável em 2 ciclos seguidos, nunca guarda falha no cache, espera com backoff exponencial (5s→60s) quando o Google limita e usa o MyMemory como fallback. Se ainda assim falhar, o status avisa “Tradução indisponível no momento — tentando de novo em Xs” em vez de mostrar o inglês como se fosse PT-BR.
-Se aparecer essa mensagem, é só esperar o backoff passar — não precisa reiniciar. Se ela ficar por minutos, veja o log: pode ser internet ou bloqueio prolongado do Google naquele IP.
+Correção do Luna (08/12/2026): agora só traduz quando você clica em **XDKKodificar** (1 pedido por clique), pelo endpoint Google-PA (`translate-pa.googleapis.com`), com 1 pedido por texto, nunca por frase; se o Google limitar, backoff de 30s→300s e fallbacks em cadeia (Microsoft grátis, depois MyMemory com os nomes de língua corrigidos: `english` → `portuguese brazil`). Nunca guarda falha no cache. O status diz o motivo certo: “Google limitou (429)” é diferente de “Sem internet”.
+Se aparecer “Google limitou”, clique de novo depois do tempo do backoff — os fallbacks já tentam sozinhos no mesmo clique. Se ficar por minutos, veja o log.
 
-**O app traduz devagar**
-Aumente o intervalo para 3–5 segundos ou selecione uma área menor.
+## Provedores de tradução (ideias do Luna Translator)
+
+Ideias inspiradas no [LunaTranslator](https://github.com/HIllya51/LunaTranslator) (GPLv3), **reescritas aqui com código próprio** — nenhum código dele foi copiado. Atribuição: as ideias de endpoint Google-PA, fila com intervalo forçado, descarte de pedido velho e fallbacks em cadeia vieram da leitura do código dele.
+
+Ordem por clique:
+1. **DeepL oficial (opcional)** — só se a variável de ambiente `DEEPL_AUTH_KEY` estiver definida no Windows (conta grátis: 500 mil caracteres/mês, `api-free.deepl.com`).
+2. **Google-PA** — endpoint `translate-pa.googleapis.com/v1/translateHtml`, o mesmo do site translate.google.com. Usa uma chave pública compartilhada do cliente web do Google; pode ser limitada, por isso há fallbacks.
+3. **Microsoft grátis** — `api.cognitive.microsofttranslator.com`, com assinatura HMAC do app Android (chave pública no código do Luna).
+4. **MyMemory** — via `deep-translator`, com os nomes corretos `english` → `portuguese brazil` (o bug era usar `en`/`pt`, que deixava o fallback morto desde a abertura).
+
+Testado em 08/12/2026 a partir deste ambiente: Google-PA e Microsoft traduziram “Hello world, how are you today?” corretamente para PT-BR; MyMemory falhou com `TooManyRequests` nesse teste — é o último fallback, e os dois primeiros já estavam funcionando.

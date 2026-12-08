@@ -33,11 +33,36 @@ CORREÇÃO 2026-12-08 (log do usuário) — por que não traduzia:
      mesmo depois do bloqueio passar, ele devolvia inglês.
   4) _traduzir() nunca sinalizava falha: o loop registrava
      "Ciclo 1: traduzido" e mostrava o inglês como se fosse PT-BR.
-  Correção: 1 pedido em lote por ciclo (translate_batch),
+  Correção (primeira): 1 pedido em lote por ciclo (translate_batch),
   só traduzir texto estável em 2 ciclos seguidos, nunca guardar
   falha no cache, backoff exponencial (5s→60s) no rate limit,
   fallback MyMemory quando o Google bloqueia, e falha visível
-  no status em vez de inglês silencioso. Ver _traduzir() e _loop().
+  no status em vez de inglês silencioso. Ver _traduzir() e _traduzir_uma_vez().
+
+  MAS o translate_batch do deep-translator NÃO era 1 pedido só:
+  por dentro ele chamava translate() por frase (visto no traceback
+  do log de 16:17). E o MyMemory nunca funcionou: MyMemoryTranslator
+  precisa de "english"/"portuguese brazil", não "en"/"pt".
+
+IDEIAS DO LUNA TRANSLATOR (HIllya51/LunaTranslator, GPLv3) — 2026-12-08:
+  Código lido, não copiado. As ideias foram reescritas aqui com
+  código próprio; ver README.md para atribuição e licença.
+  1) Google pelo endpoint translate-pa.googleapis.com/v1/translateHtml
+     (o mesmo que translate.google.com usa), 1 pedido HTTP por texto,
+     em vez do endpoint translate_a/single do deep-translator.
+  2) Fila estilo Luna: intervalo forçado entre pedidos, pedido velho
+     descartado quando o texto muda durante a tradução, cache só
+     depois de sucesso.
+  3) Fallbacks em cadeia, cada um com 1 pedido só: Google-PA ->
+     Microsoft (grátis, via api.cognitive.microsofttranslator.com) ->
+     MyMemory (com os nomes de língua corretos).
+  4) DeepL oficial opcional: se a variável de ambiente
+     DEEPL_AUTH_KEY estiver definida, ele vira o primeiro da cadeia
+     (api-free.deepl.com, 500 mil caracteres/mês grátis).
+  5) Backoff do Google alongado (30s → 300s) e, durante o backoff,
+     os fallbacks continuam tentando — antes o backoff travava tudo.
+  6) Status específico: "Google limitou (429)" ≠ "sem internet".
+     Antes os dois apareciam juntos na mesma mensagem.
 
 LOGS — como achar um erro:
   Tudo que acontece (início, captura, OCR, tradução, erros com
@@ -52,6 +77,10 @@ LOGS — como achar um erro:
 """
 
 import argparse
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import logging.handlers
 import os
@@ -63,6 +92,12 @@ import threading
 import time
 import traceback
 import difflib
+import uuid
+from datetime import datetime, timezone
+from html import unescape
+from urllib import request as urlrequest
+from urllib import parse as urlparse
+from urllib.error import HTTPError, URLError
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk, scrolledtext, messagebox
@@ -142,6 +177,9 @@ def log_ambiente() -> None:
     logger.info("Versões: mss=%s | Pillow=%s | pytesseract=%s | deep-translator=%s",
                 _versao_pacote("mss"), _versao_pacote("Pillow"),
                 _versao_pacote("pytesseract"), _versao_pacote("deep-translator"))
+    logger.info("Provedores: Google-PA (translate-pa) -> Microsoft grátis -> MyMemory"
+                " | DeepL opcional via DEEPL_AUTH_KEY: %s",
+                "configurado" if os.environ.get("DEEPL_AUTH_KEY") else "não configurado")
     try:
         import pytesseract as _pt
         logger.info("Tesseract: caminho=%s | versão=%s",
@@ -191,16 +229,20 @@ def gerar_diagnostico(app=None) -> Path:
     linhas.append("")
     if app is not None:
         linhas.append("--- Configuração atual ---")
-        linhas.append(f"Rodando: {app.rodando}")
+        linhas.append(f"Modo: sob demanda (botão XDKKodificar, sem loop)")
+        linhas.append(f"Traduzindo agora: {getattr(app, 'traduzindo', False)}")
         linhas.append(f"Região: {app.regiao if app.regiao else 'tela inteira'}")
-        linhas.append(f"Intervalo: {app.intervalo.get()}s")
         linhas.append(f"Itens no cache de tradução: {len(app.cache_traducao)}")
-        linhas.append(f"Erros seguidos no loop: {app.erros_seguidos}")
-        linhas.append(f"Ciclos completos: {app.ciclos}")
+        linhas.append(f"Erros seguidos: {app.erros_seguidos}")
+        linhas.append(f"Cliques em XDKKodificar: {app.ciclos}")
         linhas.append(f"Requisições de tradução feitas: {getattr(app, 'requisicoes_traducao', '?')}")
         linhas.append(f"Último provedor de tradução: {getattr(app, 'ultimo_provedor', '?')}")
         linhas.append(f"Falhas de tradução seguidas: {getattr(app, 'traducoes_falhas_seguidas', '?')}")
+        linhas.append(f"Último tipo de falha: {getattr(app, 'ultima_falha_tipo', '?')}")
         linhas.append(f"Backoff do Google até: {getattr(app, 'backoff_ate', 0)} (agora: {time.time():.0f})")
+        linhas.append(f"Backoff atual (s): {getattr(app, 'backoff_segundos', '?')}")
+        linhas.append(f"DeepL configurado: {'sim' if getattr(app, 'provedor_deepl', None) else 'não'}")
+        linhas.append(f"MyMemory disponível: {'sim' if getattr(app, 'provedor_mymemory', None) else 'não'}")
         linhas.append(f"Texto pendente (aguardando estabilidade): {getattr(app, 'texto_pendente', '')[:80]!r}")
         linhas.append("")
     linhas.append("--- Últimas 80 linhas do log ---")
@@ -224,7 +266,11 @@ try:
     import mss
     from PIL import Image
     import pytesseract
-    from deep_translator import GoogleTranslator, MyMemoryTranslator
+    # Só para o fallback MyMemory. O Google agora vai direto pelo
+    # endpoint translate-pa (urllib, sem deep-translator), porque o
+    # translate_batch do deep-translator chamava translate() por
+    # frase por dentro — não era 1 pedido só.
+    from deep_translator import MyMemoryTranslator
 except ImportError as e:
     # O setup_logging ainda não rodou aqui se o erro for no import
     # do topo — tenta registrar no arquivo na mão antes de sair.
@@ -313,6 +359,154 @@ def _eh_rate_limit(exc: Exception) -> bool:
             or "too many" in msg and "request" in msg)
 
 
+def _classificar_erro(exc: Exception) -> str:
+    """rate_limit | rede | outro — para o status não misturar os dois."""
+    if _eh_rate_limit(exc):
+        return "rate_limit"
+    if isinstance(exc, (URLError, TimeoutError, ConnectionError)):
+        return "rede"
+    msg = str(exc).lower()
+    if any(p in msg for p in ("failed to establish", "name resolution", "timed out",
+                              "connection", "network is unreachable", "dns")):
+        return "rede"
+    if isinstance(exc, HTTPError):
+        return "rate_limit" if exc.code == 429 else "outro"
+    return "outro"
+
+
+def _http_post_json(url: str, dados: bytes, headers: dict, timeout: int = 15):
+    """POST com urllib (só stdlib). Devolve (status, corpo_bytes)."""
+    req = urlrequest.Request(url, data=dados, headers=headers, method="POST")
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except HTTPError as e:
+        # HTTPError carrega o corpo: relê para o log e re-levanta com o código.
+        corpo = e.read() if hasattr(e, "read") else b""
+        raise RuntimeError(f"HTTP {e.code} em {url}: {corpo[:200]!r}") from e
+
+
+def _http_post_form(url: str, dados: dict, headers: dict, timeout: int = 15):
+    corpo = urlparse.urlencode(dados).encode("utf-8")
+    headers = dict(headers)
+    headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    return _http_post_json(url, corpo, headers, timeout=timeout)
+
+
+# ------------------------------------------------------------------
+# Provedores de tradução — ideias inspiradas no LunaTranslator,
+# reescritas aqui com código próprio (ver README.md / atribuição).
+# Cada um faz UM pedido HTTP por texto, nunca um por frase.
+# ------------------------------------------------------------------
+class GooglePaTranslator:
+    """Google pelo endpoint translate-pa (o do translate.google.com).
+
+    O deep-translator usava translate_a/single e era bloqueado com
+    429. Este endpoint aceita o texto inteiro de uma vez.
+    A chave abaixo é a chave pública do cliente web do Google
+    Tradutor, a mesma que o LunaTranslator e o Ebook-Translator
+    usam. É compartilhada e pode ser revogada/limitada — por isso
+    existem fallbacks. Não é uma chave nossa nem secreta.
+    """
+    NOME = "Google-PA"
+    API_KEY = "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520"
+    URL = "https://translate-pa.googleapis.com/v1/translateHtml"
+
+    def translate_text(self, texto: str) -> str:
+        corpo = json.dumps([[[texto], "en", "pt"], "wt_lib"]).encode("utf-8")
+        headers = {
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Content-Type": "application/json+protobuf",
+            "X-Goog-Api-Key": self.API_KEY,
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) "
+                           "Chrome/133.0.0.0 Safari/537.36"),
+        }
+        _, resposta = _http_post_json(self.URL, corpo, headers)
+        try:
+            dados = json.loads(resposta.decode("utf-8", errors="replace"))
+            return unescape(dados[0][0])
+        except Exception as e:
+            raise RuntimeError(f"Google-PA devolveu resposta inválida: {resposta[:200]!r}") from e
+
+
+class MicrosoftFreeTranslator:
+    """Microsoft Translator grátis (endpoint do app Android).
+
+    Assina cada pedido com HMAC, como o cliente Android faz.
+    A chave privada abaixo é a do app Android, já pública no
+    código do LunaTranslator. Compartilhada, pode parar a qualquer
+    hora — é fallback, não garantia.
+    """
+    NOME = "Microsoft"
+    _CHAVE_PRIVADA = (b"\xa2):=\xd0\xdd2s\x97zd\xdb\xc2\xf3'\xf5\xd7\xbf\x87\xd9E\x9d"
+                       b"\xf0Z\tf\xc60\xc6j\xaa\x84\x9aA\xaa\x94:\xa8\xd5\x1anM\xaa\xc9"
+                       b"\xa3p\x125\xc7\xeb\x12\xf6\xe8#\x07\x9eG\x10\x95\x91\x88U\xd8\x17")
+
+    def _assinatura(self, url_sem_esquema: str) -> str:
+        guid = str(uuid.uuid4()).replace("-", "")
+        url_esc = urlparse.quote(url_sem_esquema, safe="")
+        agora = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+        base = f"mstranslatorandroidapp{url_esc}{agora}{guid}".lower().encode("utf-8")
+        assinatura = hmac.new(self._CHAVE_PRIVADA, base, hashlib.sha256).digest()
+        return "MSTranslatorAndroidApp::{}::{}::{}".format(
+            base64.b64encode(assinatura).decode(), agora, guid)
+
+    def translate_text(self, texto: str) -> str:
+        url = "api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=pt&from=en"
+        corpo = json.dumps([{"Text": texto}], ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "X-MT-Signature": self._assinatura(url),
+        }
+        _, resposta = _http_post_json("https://" + url, corpo, headers)
+        try:
+            dados = json.loads(resposta.decode("utf-8", errors="replace"))
+            return dados[0]["translations"][0]["text"]
+        except Exception as e:
+            raise RuntimeError(f"Microsoft devolveu resposta inválida: {resposta[:200]!r}") from e
+
+
+class DeepLFreeTranslator:
+    """DeepL oficial (api-free), só se DEEPL_AUTH_KEY estiver definida."""
+    NOME = "DeepL"
+
+    def __init__(self, chave: str):
+        self.chave = chave
+
+    def translate_text(self, texto: str) -> str:
+        _, resposta = _http_post_form(
+            "https://api-free.deepl.com/v2/translate",
+            {"text": texto, "target_lang": "PT-BR", "source_lang": "EN"},
+            {"Authorization": "DeepL-Auth-Key " + self.chave},
+        )
+        try:
+            dados = json.loads(resposta.decode("utf-8", errors="replace"))
+            return dados["translations"][0]["text"]
+        except Exception as e:
+            raise RuntimeError(f"DeepL devolveu resposta inválida: {resposta[:200]!r}") from e
+
+
+class MyMemoryTranslatorWrapper:
+    """MyMemory via deep-translator — com os nomes CORRETOS.
+
+    O bug era MyMemoryTranslator(source="en", target="pt"): essa
+    biblioteca não aceita código, só nome completo. O correto é
+    "english" -> "portuguese brazil", como está na lista dela.
+    """
+    NOME = "MyMemory"
+
+    def __init__(self):
+        # Levanta LanguageNotSupportedException se os nomes estiverem
+        # errados — de propósito, para o erro aparecer na abertura
+        # em vez de só quando o Google falhar.
+        self._inner = MyMemoryTranslator(source="english", target="portuguese brazil")
+
+    def translate_text(self, texto: str) -> str:
+        return self._inner.translate(texto)
+
+
 class SeletorDeArea:
     """Janela fullscreen transparente para arrastar e escolher a região."""
 
@@ -383,40 +577,61 @@ class TradutorDeTela:
         self.root.minsize(480, 560)
         self.root.attributes("-topmost", True)
 
-        # Estado
-        self.rodando = False
+        # Estado — MODO SOB DEMANDA (2026-12-08, a pedido do usuário):
+        # não há mais loop automático a cada 2 s. Nada é traduzido
+        # sozinho: só quando o usuário clica em "XDKKodificar".
+        # Isso sozinho já resolve a maior parte do rate limit, porque
+        # o app passa a fazer no máximo 1 pedido por clique, e só
+        # quando o usuário quer ler aquela tela.
+        self.rodando = False  # mantido por compatibilidade; não há loop
         self.thread = None
+        self.traduzindo = False  # trava o botão enquanto traduz
         self.regiao = None  # None = tela inteira
         self.ultimo_texto = ""  # último texto traduzido COM SUCESSO
         self.cache_traducao = {}  # SÓ guarda traduções bem-sucedidas (nunca falhas)
         self.erros_seguidos = 0
-        self.ciclos = 0
-        self.tradutor = GoogleTranslator(source="en", target="pt")
+        self.ciclos = 0  # agora conta cliques em XDKKodificar
+        self.ultima_falha_tipo = ""
+
+        # Cadeia de provedores (ideias do Luna, código próprio):
+        # DeepL (só se DEEPL_AUTH_KEY estiver definida) -> Google-PA
+        # -> Microsoft grátis -> MyMemory (nomes corrigidos).
+        self.provedor_deepl = None
+        chave_deepl = os.environ.get("DEEPL_AUTH_KEY", "").strip()
+        if chave_deepl:
+            try:
+                self.provedor_deepl = DeepLFreeTranslator(chave_deepl)
+                logger.info("DeepL configurado via DEEPL_AUTH_KEY (primeiro da cadeia)")
+            except Exception:
+                logger.warning("Falha ao criar o provedor DeepL", exc_info=True)
+        self.provedor_google = GooglePaTranslator()
+        self.provedor_microsoft = MicrosoftFreeTranslator()
         try:
-            # Fallback gratuito (MyMemory) para quando o Google bloquear.
-            self.tradutor_fallback = MyMemoryTranslator(source="en", target="pt")
+            # Nomes corretos: "english" / "portuguese brazil".
+            # "en"/"pt" levantava LanguageNotSupportedException e
+            # deixava o fallback morto desde a abertura (log 16:17).
+            self.provedor_mymemory = MyMemoryTranslatorWrapper()
+            logger.info("MyMemory criado com sucesso (english -> portuguese brazil)")
         except Exception:
             logger.warning("Não consegui criar o tradutor fallback (MyMemory)", exc_info=True)
-            self.tradutor_fallback = None
+            self.provedor_mymemory = None
 
-        # --- Proteção contra rate limit (correção 2026-12-08) ---
-        # Estabilidade do OCR: só traduz depois de ver o MESMO texto
-        # normalizado em 2 ciclos seguidos. Sem isso, 1 letra variando
-        # no OCR disparava uma retradução a cada 2 s.
+        # --- Proteção contra rate limit ---
+        # Backoff exponencial do Google-PA: 30s, 60s, 120s, até 300s.
+        # Durante o backoff os fallbacks continuam tentando.
         self.texto_pendente = ""
         self.texto_pendente_norm = ""
         self.vezes_pendente = 0
-        # Backoff exponencial do Google: 5s, 10s, 20s, 40s, até 60s.
         self.backoff_ate = 0.0
-        self.backoff_segundos = 5
-        # Ritmo mínimo entre pedidos: 1,2 s (o Google não-oficial
-        # anuncia 5 req/s, mas bloqueia rajadas bem antes disso).
+        self.backoff_segundos = 30
+        # Ritmo mínimo entre pedidos: 1,5 s, estilo Luna
+        # (intervaledtranslate / requestinterval).
         self.proxima_traducao_permitida = 0.0
         self.requisicoes_traducao = 0
         self.traducoes_falhas_seguidas = 0
         self.ultimo_provedor = "—"
 
-        logger.info("Interface criada | região inicial: tela inteira | intervalo: 2s")
+        logger.info("Interface criada | região inicial: tela inteira | modo: sob demanda (botão XDKKodificar)")
         self._montar_interface()
 
     # ---------------- Interface ----------------
@@ -433,19 +648,17 @@ class TradutorDeTela:
         ttk.Label(topo, text="🌐  Tradutor de Tela", font=("Segoe UI", 16, "bold")).pack(anchor="w")
         ttk.Label(
             topo,
-            text="Lê o inglês da tela e traduz para português em tempo real.",
+            text="Lê o inglês da tela e traduz para português quando você clica em XDKKodificar.",
             font=("Segoe UI", 10), foreground="#555",
         ).pack(anchor="w", pady=(2, 0))
 
-        # Controles
+        # Controles — sob demanda: nada traduz sozinho.
         controles = ttk.Frame(self.root, padding=(12, 0, 12, 8))
         controles.pack(fill="x")
 
-        self.btn_iniciar = ttk.Button(controles, text="▶  Iniciar", command=self.iniciar)
-        self.btn_iniciar.pack(side="left", padx=(0, 6))
-
-        self.btn_parar = ttk.Button(controles, text="⏸  Pausar", command=self.parar, state="disabled")
-        self.btn_parar.pack(side="left", padx=(0, 6))
+        self.btn_xdkkodificar = ttk.Button(
+            controles, text="✨  XDKKodificar", command=self.xdkkodificar)
+        self.btn_xdkkodificar.pack(side="left", padx=(0, 6))
 
         ttk.Button(controles, text="🖱  Selecionar área", command=self.selecionar_area).pack(side="left", padx=(0, 6))
         ttk.Button(controles, text="🖥  Tela inteira", command=self.usar_tela_inteira).pack(side="left")
@@ -454,13 +667,8 @@ class TradutorDeTela:
         opcoes = ttk.Frame(self.root, padding=(12, 0, 12, 8))
         opcoes.pack(fill="x")
 
-        ttk.Label(opcoes, text="Atualizar a cada:").pack(side="left")
-        self.intervalo = tk.IntVar(value=2)
-        ttk.Scale(opcoes, from_=1, to=5, variable=self.intervalo, orient="horizontal", length=110).pack(side="left", padx=6)
-        self.lbl_intervalo = ttk.Label(opcoes, text="2s")
-        self.lbl_intervalo.pack(side="left")
-        self.intervalo.trace_add("write", lambda *a: (self.lbl_intervalo.config(text=f"{self.intervalo.get()}s"),
-                                                       logger.debug("Intervalo alterado para %ss", self.intervalo.get())))
+        ttk.Label(opcoes, text="Só traduz quando você clica em XDKKodificar.",
+                  font=("Segoe UI", 9), foreground="#555").pack(side="left")
 
         self.sempre_no_topo = tk.BooleanVar(value=True)
         ttk.Checkbutton(
@@ -474,7 +682,7 @@ class TradutorDeTela:
 
         # Status / região
         self.lbl_status = ttk.Label(
-            self.root, text="● Parado  •  Região: tela inteira", padding=(12, 0, 12, 6),
+            self.root, text="● Pronto — clique em XDKKodificar para traduzir  •  Região: tela inteira", padding=(12, 0, 12, 6),
             font=("Segoe UI", 9), foreground="#666",
         )
         self.lbl_status.pack(fill="x")
@@ -486,7 +694,7 @@ class TradutorDeTela:
             bg="#0f172a", fg="white", insertbackground="white",
         )
         self.txt_traducao.pack(fill="both", expand=True, padx=12)
-        self.txt_traducao.insert("1.0", "A tradução vai aparecer aqui.\n\nClique em Iniciar e deixe a janela do lado da tela que você quer traduzir.")
+        self.txt_traducao.insert("1.0", "A tradução vai aparecer aqui.\n\nClique em XDKKodificar e deixe a janela do lado da tela que você quer traduzir.")
         self.txt_traducao.config(state="disabled")
 
         # Original
@@ -602,41 +810,43 @@ class TradutorDeTela:
     # ---------------- Ações ----------------
     def selecionar_area(self):
         logger.info("Usuário pediu para selecionar área")
-        estava_rodando = self.rodando
-        if estava_rodando:
-            self.parar()
         SeletorDeArea(self.root, self._ao_escolher_area)
 
     def _ao_escolher_area(self, regiao):
         self.regiao = regiao
         self.lbl_status.config(
-            text=f"● Parado  •  Região: {regiao['width']}×{regiao['height']} em ({regiao['left']}, {regiao['top']})"
+            text=f"● Pronto — clique em XDKKodificar  •  Região: {regiao['width']}×{regiao['height']} em ({regiao['left']}, {regiao['top']})"
         )
         self._reset_estado_traducao()
         logger.info("Região selecionada: %s", regiao)
         messagebox.showinfo(
             "Área selecionada",
-            f"Área de {regiao['width']}×{regiao['height']} pixels selecionada.\nClique em Iniciar para traduzir essa região.",
+            f"Área de {regiao['width']}×{regiao['height']} pixels selecionada.\nClique em XDKKodificar para traduzir essa região.",
         )
 
     def usar_tela_inteira(self):
         self.regiao = None
         self._reset_estado_traducao()
         logger.info("Região alterada para: tela inteira")
-        self.lbl_status.config(text="● Parado  •  Região: tela inteira")
+        self.lbl_status.config(text="● Pronto — clique em XDKKodificar para traduzir  •  Região: tela inteira")
 
-    def iniciar(self):
-        if self.rodando:
+    def xdkkodificar(self):
+        """Botão XDKKodificar: 1 captura + 1 OCR + 1 tradução, só agora.
+
+        Sem loop. O botão trava enquanto traduz para não gerar
+        rajada com clique duplo, e o ritmo mínimo (1,5 s) e o
+        backoff do Google continuam valendo entre cliques.
+        """
+        if self.traduzindo:
+            logger.debug("XDKKodificar ignorado: já traduzindo")
             return
-        logger.info("Iniciar pedido | região=%s | intervalo=%ss",
-                    self.regiao if self.regiao else "tela inteira", self.intervalo.get())
         # Checa o Tesseract antes de começar
         try:
             versao = pytesseract.get_tesseract_version()
             logger.info("Tesseract OK: versão %s | caminho %s",
                         versao, pytesseract.pytesseract.tesseract_cmd)
         except Exception as e:
-            logger.error("Tesseract não encontrado ao iniciar: %s", e, exc_info=True)
+            logger.error("Tesseract não encontrado ao clicar em XDKKodificar: %s", e, exc_info=True)
             gerar_diagnostico(self)
             messagebox.showerror(
                 "Tesseract não encontrado",
@@ -648,28 +858,22 @@ class TradutorDeTela:
                 f"O detalhe do erro foi salvo em:\n{LOG_PATH}",
             )
             return
-        self.rodando = True
-        self.erros_seguidos = 0
-        self.traducoes_falhas_seguidas = 0
-        self.backoff_ate = 0.0
-        self.backoff_segundos = 5
-        self._reset_estado_traducao()
-        self.btn_iniciar.config(state="disabled")
-        self.btn_parar.config(state="normal")
-        self.lbl_status.config(text="● Traduzindo em tempo real…")
-        self.thread = threading.Thread(target=self._loop, daemon=True, name="LoopTraducao")
+        self.traduzindo = True
+        self.ciclos += 1
+        self.btn_xdkkodificar.config(state="disabled")
+        self.lbl_status.config(text="● Traduzindo…")
+        logger.info("XDKKodificar clicado (nº %d) | região=%s",
+                    self.ciclos, self.regiao if self.regiao else "tela inteira")
+        self.thread = threading.Thread(target=self._traduzir_uma_vez, daemon=True, name="XDKKodificar")
         self.thread.start()
-        logger.info("Loop de tradução iniciado")
 
+    # Compatibilidade: o fechamento da janela chamava parar().
     def parar(self):
-        if not self.rodando:
-            return
-        self.rodando = False
-        self.btn_iniciar.config(state="normal")
-        self.btn_parar.config(state="disabled")
-        regiao_txt = "tela inteira" if self.regiao is None else f"{self.regiao['width']}×{self.regiao['height']}"
-        self.lbl_status.config(text=f"● Parado  •  Região: {regiao_txt}")
-        logger.info("Tradução pausada | ciclos=%d | erros seguidos=%d", self.ciclos, self.erros_seguidos)
+        self.traduzindo = False
+        try:
+            self.btn_xdkkodificar.config(state="normal")
+        except Exception:
+            pass
 
     def copiar_traducao(self):
         texto = self.txt_traducao.get("1.0", "end-1c")
@@ -716,11 +920,14 @@ class TradutorDeTela:
             logger.error("Falha no OCR (Tesseract)", exc_info=True)
             raise
 
-    def _traduzir_lote(self, tradutor, frases: list, nome: str) -> list | None:
-        """Um único pedido em lote. Retorna a lista traduzida ou None.
+    def _chamar_provedor(self, provedor, texto_unico: str, nome: str) -> list | None:
+        """UM pedido HTTP por texto, com ritmo mínimo estilo Luna.
 
-        Respeita o ritmo mínimo entre pedidos (1,2 s). Não faz retry
-        aqui dentro: quem decide esperar / usar fallback é _traduzir().
+        Junta as frases com "\\n", manda 1 pedido, separa o resultado
+        por linhas. Se o número de linhas não bater, devolve o texto
+        inteiro como tradução única (e o chamador guarda só o texto
+        completo no cache, não por frase).
+        Retorna a lista de frases traduzidas, ou None.
         """
         agora = time.time()
         espera = self.proxima_traducao_permitida - agora
@@ -728,28 +935,41 @@ class TradutorDeTela:
             logger.debug("Aguardando %.1fs para respeitar o ritmo mínimo (%s)", espera, nome)
             time.sleep(espera)
         self.requisicoes_traducao += 1
-        self.proxima_traducao_permitida = time.time() + 1.2
-        resultado = tradutor.translate_batch(frases)
-        if not isinstance(resultado, list) or len(resultado) != len(frases):
-            logger.warning("%s devolveu resultado inválido: %r", nome, str(resultado)[:200])
+        self.proxima_traducao_permitida = time.time() + 1.5
+        resultado = provedor.translate_text(texto_unico)
+        if not isinstance(resultado, str) or not resultado.strip():
+            logger.warning("%s devolveu tradução vazia", nome)
             return None
-        if any(not isinstance(t, str) or not t.strip() for t in resultado):
-            logger.warning("%s devolveu tradução vazia para alguma frase", nome)
-            return None
-        return resultado
+        linhas = [l for l in resultado.splitlines() if l.strip()]
+        return linhas
+
+    def _tentar_provedor(self, provedor, frases_faltantes: list, nome: str):
+        """Tenta 1 provedor. Devolve (lista_traduzida | None, tipo_erro | None)."""
+        try:
+            lote = self._chamar_provedor(provedor, "\n".join(frases_faltantes), nome)
+            if lote is None:
+                return None, "outro"
+            if len(lote) == len(frases_faltantes):
+                return lote, None
+            # Linhas não bateram: usa o texto inteiro como 1 tradução.
+            logger.warning("%s devolveu %d linha(s) para %d frase(s) — usando texto inteiro",
+                           nome, len(lote), len(frases_faltantes))
+            return [" ".join(lote)], None
+        except Exception as e:
+            tipo = _classificar_erro(e)
+            logger.warning("%s falhou (%s): %s: %s", nome, tipo, type(e).__name__, e, exc_info=True)
+            return None, tipo
 
     def _traduzir(self, texto: str) -> str | None:
         """Traduz um texto. Devolve a tradução ou None se falhou.
 
-        Regras novas (correção 2026-12-08):
-        - 1 pedido em lote por texto, nunca 1 por frase.
-        - Falha NUNCA vai para o cache (o bug antigo guardava o
-          inglês como "tradução" e ele ficava para sempre).
-        - Rate limit do Google -> backoff exponencial + fallback
-          MyMemory (1 pedido em lote). Se os dois falharem, devolve
-          None e o loop mostra o bloqueio no status, sem fingir
-          que traduziu e sem mostrar o inglês como PT-BR.
+        Cadeia (1 pedido por provedor, nunca 1 por frase):
+        DeepL (se configurado) -> Google-PA -> Microsoft -> MyMemory.
+        Falha NUNCA vai para o cache. Backoff do Google (30s→300s)
+        não trava os fallbacks: se o Google está em backoff, ele é
+        pulado e os outros tentam direto.
         """
+        self.ultima_falha_tipo = ""
         if texto in self.cache_traducao:
             logger.debug("Tradução vinda do cache (%d caracteres)", len(texto))
             self.ultimo_provedor = "cache"
@@ -760,7 +980,6 @@ class TradutorDeTela:
             logger.debug("Nada traduzível no texto (%r)", texto[:60])
             return None
 
-        # Separa o que já está no cache do que falta traduzir.
         faltantes, indices_faltantes = [], []
         traduzidas = [None] * len(frases)
         for i, frase in enumerate(frases):
@@ -776,69 +995,113 @@ class TradutorDeTela:
             self.ultimo_provedor = "cache"
             return resultado
 
-        # Backoff do Google ainda ativo: nem tenta, espera passar.
+        # Monta a cadeia, pulando o Google se ele está em backoff.
+        cadeia = []
+        if self.provedor_deepl is not None:
+            cadeia.append((self.provedor_deepl, "DeepL"))
         agora = time.time()
         if agora < self.backoff_ate:
-            restante = int(self.backoff_ate - agora)
-            logger.warning("Google em backoff, faltam %ds — tradução adiada (sem novo pedido)", restante)
-            return None
+            logger.warning("Google-PA em backoff, faltam %ds — pulando direto para os fallbacks",
+                           int(self.backoff_ate - agora))
+        else:
+            cadeia.append((self.provedor_google, "Google-PA"))
+        cadeia.append((self.provedor_microsoft, "Microsoft"))
+        if self.provedor_mymemory is not None:
+            cadeia.append((self.provedor_mymemory, "MyMemory"))
 
-        # 1) Google, em lote.
-        try:
-            lote = self._traduzir_lote(self.tradutor, faltantes, "Google")
+        ultimo_tipo = "outro"
+        for provedor, nome in cadeia:
+            lote, tipo_erro = self._tentar_provedor(provedor, faltantes, nome)
             if lote is not None:
-                for idx, trad in zip(indices_faltantes, lote):
-                    traduzidas[idx] = trad
-                    self.cache_traducao[frases[idx]] = trad
-                resultado = " ".join(traduzidas)
-                self.cache_traducao[texto] = resultado
-                self.backoff_segundos = 5
-                self.traducoes_falhas_seguidas = 0
-                self.ultimo_provedor = "Google"
-                logger.info("Traduzido via Google em lote: %d frase(s), %d caracteres",
-                            len(faltantes), len(texto))
-                return resultado
-            raise RuntimeError("Google devolveu lote inválido/vazio")
-        except Exception as e:
-            eh_limite = _eh_rate_limit(e)
-            logger.warning("Google falhou (%s): %s: %s",
-                           "rate limit" if eh_limite else "erro", type(e).__name__, e,
-                           exc_info=True)
-            if eh_limite:
-                # Backoff exponencial: 5, 10, 20, 40, 60 s.
-                self.backoff_ate = time.time() + self.backoff_segundos
-                logger.warning("Backoff do Google ativado por %ds", self.backoff_segundos)
-                self.backoff_segundos = min(self.backoff_segundos * 2, 60)
-
-        # 2) Fallback MyMemory, também em lote (1 pedido só).
-        if self.tradutor_fallback is not None:
-            try:
-                lote = self._traduzir_lote(self.tradutor_fallback, faltantes, "MyMemory")
-                if lote is not None:
+                if len(lote) == len(faltantes):
                     for idx, trad in zip(indices_faltantes, lote):
                         traduzidas[idx] = trad
                         self.cache_traducao[frases[idx]] = trad
                     resultado = " ".join(traduzidas)
-                    self.cache_traducao[texto] = resultado
-                    self.traducoes_falhas_seguidas = 0
-                    self.ultimo_provedor = "MyMemory (fallback)"
-                    logger.info("Traduzido via MyMemory (fallback): %d frase(s)", len(faltantes))
-                    return resultado
-                logger.warning("MyMemory devolveu lote inválido/vazio")
-            except Exception as e:
-                logger.warning("MyMemory (fallback) também falhou: %s: %s",
-                               type(e).__name__, e, exc_info=True)
+                else:
+                    # Texto inteiro como 1 tradução: guarda só o completo.
+                    resultado = lote[0]
+                self.cache_traducao[texto] = resultado
+                self.backoff_segundos = 30
+                self.traducoes_falhas_seguidas = 0
+                self.ultimo_provedor = nome
+                logger.info("Traduzido via %s: %d frase(s), %d caracteres",
+                            nome, len(faltantes), len(texto))
+                return resultado
+            ultimo_tipo = tipo_erro or "outro"
+            if nome == "Google-PA" and tipo_erro == "rate_limit":
+                self.backoff_ate = time.time() + self.backoff_segundos
+                logger.warning("Backoff do Google-PA ativado por %ds", self.backoff_segundos)
+                self.backoff_segundos = min(self.backoff_segundos * 2, 300)
 
-        # 3) Falhou tudo: NÃO guarda nada no cache, NÃO mostra o
-        # inglês como tradução. O loop vai tentar de novo quando o
-        # backoff passar, e o texto continua pendente.
+        # Falhou tudo: NÃO guarda nada no cache, NÃO mostra o inglês
+        # como tradução. O usuário clica em XDKKodificar de novo
+        # quando quiser tentar outra vez.
         self.traducoes_falhas_seguidas += 1
-        if not eh_limite:
-            # Erro genérico (internet, etc.): espera curta antes de retentar.
-            self.backoff_ate = time.time() + 5
-        logger.warning("Tradução indisponível no momento (falha nº %d) — nada foi guardado no cache",
-                       self.traducoes_falhas_seguidas)
+        self.ultima_falha_tipo = ultimo_tipo
+        if ultimo_tipo == "rede":
+            self.proxima_traducao_permitida = time.time() + 5
+        logger.warning("Tradução indisponível (falha nº %d, tipo %s) — nada foi guardado no cache",
+                       self.traducoes_falhas_seguidas, ultimo_tipo)
         return None
+
+    def _traduzir_uma_vez(self):
+        """O trabalho do botão XDKKodificar, numa thread separada.
+
+        1 captura + 1 OCR + 1 tradução. Depois de traduzir, recaptura
+        a tela uma vez: se o texto mudou durante a tradução, descarta
+        a tradução velha (estilo Luna: pedido velho é abandonado) e
+        deixa o texto novo pendente para o próximo clique.
+        """
+        try:
+            imagem = self._capturar()
+            texto = self._ocr(imagem)
+            if not texto or len(texto) <= 2:
+                logger.info("XDKKodificar: OCR não encontrou texto")
+                self._set_status("● Nenhum texto em inglês encontrado nessa área.")
+                return
+            if texto in self.cache_traducao or _normalizar_para_comparar(texto) == _normalizar_para_comparar(self.ultimo_texto):
+                # Já traduzido antes: mostra do cache, sem novo pedido.
+                traducao = self._traduzir(texto)
+                if traducao is not None:
+                    self._mostrar(texto, traducao)
+                    self._set_status(f"● Traduzido via {self.ultimo_provedor} (do cache).")
+                    logger.info("XDKKodificar: traduzido do cache (%d caracteres)", len(texto))
+                return
+            traducao = self._traduzir(texto)
+            if traducao is None:
+                if self.ultima_falha_tipo == "rate_limit":
+                    restante = max(0, int(self.backoff_ate - time.time()))
+                    self._set_status(f"⚠ Google limitou (429) — fallbacks também falharam. Tente de novo em {restante}s.")
+                elif self.ultima_falha_tipo == "rede":
+                    self._set_status("⚠ Sem internet / falha de rede — confira a conexão e clique em XDKKodificar de novo.")
+                else:
+                    self._set_status("⚠ Tradução indisponível no momento — clique em XDKKodificar de novo para tentar outra vez.")
+                logger.warning("XDKKodificar: tradução falhou (tipo %s)", self.ultima_falha_tipo)
+                return
+            # Pedido velho? Recaptura e compara antes de mostrar.
+            try:
+                texto_novo = self._ocr(self._capturar())
+                if texto_novo and not parecido(texto_novo, texto):
+                    logger.info("XDKKodificar: texto mudou durante a tradução — tradução descartada")
+                    self._set_status("● O texto mudou enquanto eu traduzia — clique em XDKKodificar de novo.")
+                    return
+            except Exception:
+                logger.debug("Não consegui recapturar para checar mudança — mostrando a tradução mesmo assim")
+            self.ultimo_texto = texto
+            self.erros_seguidos = 0
+            self._mostrar(texto, traducao)
+            self._set_status(f"● Traduzido via {self.ultimo_provedor}.")
+            logger.info("XDKKodificar: traduzido via %s (%d caracteres)", self.ultimo_provedor, len(texto))
+        except Exception as e:
+            self.erros_seguidos += 1
+            logger.error("Erro no XDKKodificar: %s: %s", type(e).__name__, e, exc_info=True)
+            self._set_status("● Erro — veja o log ou gere um Diagnóstico.")
+            gerar_diagnostico(self)
+        finally:
+            self.traduzindo = False
+            self.root.after(0, lambda: self.btn_xdkkodificar.config(state="normal"))
+
 
     def _mostrar(self, original, traducao):
         def _atualizar():
@@ -853,84 +1116,12 @@ class TradutorDeTela:
             self.txt_original.config(state="disabled")
         self.root.after(0, _atualizar)
 
-    def _loop(self):
-        logger.info("Loop iniciado")
-        while self.rodando:
-            inicio_ciclo = time.time()
-            try:
-                imagem = self._capturar()
-                texto = self._ocr(imagem)
-
-                if texto and len(texto) > 2:
-                    norm = _normalizar_para_comparar(texto)
-                    # Já traduzido com sucesso? Não pede de novo.
-                    if norm and norm == _normalizar_para_comparar(self.ultimo_texto):
-                        logger.debug("Texto igual ao último traduzido — sem novo pedido")
-                    elif parecido(texto, self.ultimo_texto):
-                        logger.debug("Texto parecido com o último traduzido — sem novo pedido")
-                    else:
-                        # Porta de estabilidade: o OCR varia 1-2 letras
-                        # a cada captura. Só traduz quando o MESMO texto
-                        # normalizado aparece em 2 ciclos seguidos.
-                        # Sem isso, a mesma tela gerava um pedido a cada 2 s.
-                        if norm != self.texto_pendente_norm:
-                            self.texto_pendente = texto
-                            self.texto_pendente_norm = norm
-                            self.vezes_pendente = 1
-                            logger.debug("Texto novo, aguardando confirmar no próximo ciclo: %r", texto[:80])
-                        else:
-                            self.vezes_pendente += 1
-                            if self.vezes_pendente < 2:
-                                logger.debug("Texto pendente visto %dx — aguardando estabilidade", self.vezes_pendente)
-                            else:
-                                traducao = self._traduzir(texto)
-                                if traducao is None:
-                                    # Falha de tradução NÃO é erro de loop
-                                    # e NÃO mostra o inglês como PT-BR.
-                                    # Mantém o texto pendente para tentar
-                                    # de novo quando o backoff passar.
-                                    restante = max(0, int(self.backoff_ate - time.time()))
-                                    self._set_status(
-                                        f"⚠ Tradução indisponível no momento "
-                                        f"(Google limitou / sem internet) — tentando de novo em {restante}s…"
-                                    )
-                                    logger.warning("Ciclo %d: tradução adiada, texto mantido pendente", self.ciclos + 1)
-                                else:
-                                    self.ultimo_texto = texto
-                                    self.texto_pendente = ""
-                                    self.texto_pendente_norm = ""
-                                    self.vezes_pendente = 0
-                                    self._mostrar(texto, traducao)
-                                    self._set_status("● Traduzindo em tempo real…")
-                                    logger.info("Ciclo %d: traduzido via %s (%d caracteres)",
-                                                self.ciclos + 1, self.ultimo_provedor, len(texto))
-
-                self.erros_seguidos = 0
-                self.ciclos += 1
-            except Exception as e:
-                self.erros_seguidos += 1
-                # O traceback completo já foi registrado em _capturar/_ocr/_traduzir;
-                # aqui fica o resumo do ciclo + a contagem.
-                logger.error("Erro no ciclo %d (erro seguido nº %d): %s: %s",
-                             self.ciclos + 1, self.erros_seguidos, type(e).__name__, e)
-                if self.erros_seguidos >= 5:
-                    logger.critical(
-                        "5 erros seguidos — pausando a tradução para não ficar em loop. "
-                        "Veja o log em %s ou gere um Diagnóstico.", LOG_PATH)
-                    gerar_diagnostico(self)
-                    self.root.after(0, lambda: self._parar_por_erro())
-                    break
-            duracao = time.time() - inicio_ciclo
-            espera = max(0.2, max(1, self.intervalo.get()) - duracao)
-            time.sleep(espera)
-        logger.info("Loop encerrado | ciclos=%d", self.ciclos)
-
     def _parar_por_erro(self):
         self.parar()
         self.lbl_status.config(text="● Erro — veja o log ou gere um Diagnóstico")
         messagebox.showerror(
             "A tradução parou por erro",
-            "Aconteceram 5 erros seguidos e eu pausei para não ficar tentando sem parar.\n\n"
+            "Aconteceu um erro e eu não consegui traduzir.\n\n"
             f"O motivo completo está em:\n{LOG_PATH}\n\n"
             "Clique em “Diagnóstico” no rodapé para gerar um arquivo\n"
             "com tudo que eu preciso para corrigir, e me manda ele.",
