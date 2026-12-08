@@ -1,4 +1,4 @@
-# Tradutor de Tela — Inglês → Português Brasileiro em tempo real
+# Tradutor de Tela — Inglês → Português Brasileiro (El XDKKodificador)
 
 Um aplicativo para **Windows 10 / 11** que lê diálogos de visual novels e mostra a tradução numa janela separada.
 
@@ -8,7 +8,7 @@ Ideal para ler jogos, vídeos, sites, PDFs, programas e qualquer coisa que apare
 
 1. **Monitora** a janela do jogo selecionada e captura a área do diálogo
 2. **Lê o texto** em inglês com OCR (Tesseract)
-3. **Traduz** para PT-BR com o Google Tradutor
+3. Você clica em **✨ XDKKodificar** — aí ele **traduz** para PT-BR, com 1 pedido só
 4. **Mostra** a tradução numa janela separada, sempre por cima das outras
 
 ## O que você precisa instalar antes
@@ -48,7 +48,8 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 - Selecione só a área com o texto, em vez da tela inteira — fica mais rápido e mais preciso.
 - Texto com contraste bom (letra escura em fundo claro, ou o inverso) é lido melhor.
 - Fonte muito pequena pode falhar — aumente o zoom do programa/jogo se der.
-- Se a tradução ficar parada, é porque o texto na tela não mudou. O app só retraduz quando o texto muda.
+- Se clicar de novo com o mesmo texto na tela, a tradução vem do cache, sem novo pedido.
+- Se o texto mudar enquanto ele traduz, a tradução velha é descartada — clique em XDKKodificar de novo.
 
 ## Arquivos
 
@@ -76,9 +77,9 @@ O arquivo gira sozinho: no máximo 2 MB por arquivo, 5 arquivos antigos guardado
 No aplicativo, no rodapé, tem dois botões novos:
 
 - **📄 Abrir log** — abre uma janela com o log completo, com botões para atualizar, copiar tudo, abrir a pasta e limpar o log.
-- **🐞 Diagnóstico** — gera `logs/diagnostico.txt` e copia o conteúdo. Esse arquivo já tem a versão do Python, do Windows, do Tesseract, das bibliotecas, a configuração atual (região, intervalo) e as últimas 80 linhas do log. É só colar (Ctrl+V) quando for pedir ajuda.
+- **🐞 Diagnóstico** — gera `logs/diagnostico.txt` e copia o conteúdo. Esse arquivo já tem a versão do Python, do Windows, do Tesseract, das bibliotecas, a configuração atual (região, provedores) e as últimas 80 linhas do log. É só colar (Ctrl+V) quando for pedir ajuda.
 
-Se o app parar sozinho, provavelmente foram 5 erros seguidos — ele pausa para não ficar em loop e avisa. O motivo completo está no log.
+Se der erro num clique, o motivo completo está no log. O app não fica tentando sozinho.
 
 Para um log ainda mais detalhado, rode pelo terminal:
 ```
@@ -100,8 +101,8 @@ pip install -r requirements.txt
 
 **Tradução não aparece / aparece o texto em inglês**
 Era o bug corrigido em 08/12/2026: o app fazia 1 pedido ao Google por frase, em rajada, e retraduzia a mesma tela a cada 2 s por causa de 1-2 letras variando no OCR — o Google bloqueava com `TooManyRequests` e o app guardava o inglês no cache como se fosse a tradução.
-Agora ele faz 1 pedido em lote por texto, só traduz texto estável em 2 ciclos seguidos, nunca guarda falha no cache, espera com backoff exponencial (5s→60s) quando o Google limita e usa o MyMemory como fallback. Se ainda assim falhar, o status avisa “Tradução indisponível no momento — tentando de novo em Xs” em vez de mostrar o inglês como se fosse PT-BR.
-Se aparecer essa mensagem, é só esperar o backoff passar — não precisa reiniciar. Se ela ficar por minutos, veja o log: pode ser internet ou bloqueio prolongado do Google naquele IP.
+Correção do Luna (08/12/2026): agora só traduz quando você clica em **XDKKodificar** (1 pedido por clique), pelo endpoint Google-PA (`translate-pa.googleapis.com`), com 1 pedido por texto, nunca por frase; se o Google limitar, backoff de 30s→300s e fallbacks em cadeia (Microsoft grátis, depois MyMemory com os nomes de língua corrigidos: `english` → `portuguese brazil`). Nunca guarda falha no cache. O status diz o motivo certo: “Google limitou (429)” é diferente de “Sem internet”.
+Se aparecer “Google limitou”, clique de novo depois do tempo do backoff — os fallbacks já tentam sozinhos no mesmo clique. Se ficar por minutos, veja o log.
 
 **O app traduz devagar**
 Selecione apenas a caixa de diálogo para reduzir o tempo de OCR. A leitura começa 2 segundos após o último espaço/clique elegível.
