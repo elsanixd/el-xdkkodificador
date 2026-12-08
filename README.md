@@ -33,8 +33,9 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 3. No aplicativo:
    - Abra o jogo e clique em **Selecionar janela**.
    - Opcionalmente, use **Área do diálogo** para limitar o OCR à caixa de texto.
-   - Clique em **▶ Monitorar** para habilitar os inputs, ou use **✨ Traduzir agora** para uma leitura manual.
-4. Durante o monitoramento, pressione **Espaço** com o jogo ativo ou clique dentro da janela do jogo. O app espera 2 segundos após o último input e então lê e traduz o diálogo.
+   - Pressione **X** em qualquer momento ou clique em **✨ XDKKodificar** para traduzir agora.
+   - Clique em **▶ Monitorar** se também quiser que cliques dentro da janela do jogo traduzam automaticamente após 2 segundos.
+4. O atalho **X** funciona enquanto o app estiver aberto, mesmo com o monitoramento pausado.
 5. Use **📋 Copiar tradução** para colar o texto onde quiser.
 
 ## Como gerar o .exe
