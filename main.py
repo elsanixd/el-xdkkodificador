@@ -60,12 +60,15 @@ import re
 import subprocess
 import sys
 import threading
+import ctypes
+from ctypes import wintypes
 import time
 import traceback
 import difflib
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk, scrolledtext, messagebox
+from pynput import keyboard, mouse
 
 # ------------------------------------------------------------------
 # LOGGING — configurado ANTES de qualquer outra coisa, para que até
@@ -193,7 +196,8 @@ def gerar_diagnostico(app=None) -> Path:
         linhas.append("--- Configuração atual ---")
         linhas.append(f"Rodando: {app.rodando}")
         linhas.append(f"Região: {app.regiao if app.regiao else 'tela inteira'}")
-        linhas.append(f"Intervalo: {app.intervalo.get()}s")
+        linhas.append(f"Janela alvo: {getattr(app, 'titulo_janela', '') or 'não selecionada'}")
+        linhas.append(f"Idioma de destino: {app.combo_idioma.get() if hasattr(app, 'combo_idioma') else 'Portuguese'}")
         linhas.append(f"Itens no cache de tradução: {len(app.cache_traducao)}")
         linhas.append(f"Erros seguidos no loop: {app.erros_seguidos}")
         linhas.append(f"Ciclos completos: {app.ciclos}")
@@ -387,6 +391,14 @@ class TradutorDeTela:
         self.rodando = False
         self.thread = None
         self.regiao = None  # None = tela inteira
+        self.janela_alvo = None
+        self.titulo_janela = ""
+        self.regiao_relativa = None
+        self.listener_teclado = None
+        self.listener_mouse = None
+        self.evento_input = threading.Event()
+        self.prazo_captura = 0.0
+        self.idioma_destino = tk.StringVar(value="portuguese")
         self.ultimo_texto = ""  # último texto traduzido COM SUCESSO
         self.cache_traducao = {}  # SÓ guarda traduções bem-sucedidas (nunca falhas)
         self.erros_seguidos = 0
@@ -416,7 +428,7 @@ class TradutorDeTela:
         self.traducoes_falhas_seguidas = 0
         self.ultimo_provedor = "—"
 
-        logger.info("Interface criada | região inicial: tela inteira | intervalo: 2s")
+        logger.info("Interface criada | modo visual novel | atraso após input: 2s")
         self._montar_interface()
 
     # ---------------- Interface ----------------
@@ -447,20 +459,20 @@ class TradutorDeTela:
         self.btn_parar = ttk.Button(controles, text="⏸  Pausar", command=self.parar, state="disabled")
         self.btn_parar.pack(side="left", padx=(0, 6))
 
-        ttk.Button(controles, text="🖱  Selecionar área", command=self.selecionar_area).pack(side="left", padx=(0, 6))
-        ttk.Button(controles, text="🖥  Tela inteira", command=self.usar_tela_inteira).pack(side="left")
+        ttk.Button(controles, text="🎮 Selecionar janela", command=self.selecionar_janela).pack(side="left", padx=(0, 6))
+        ttk.Button(controles, text="🖱 Área do diálogo", command=self.selecionar_area).pack(side="left")
 
         # Opções
         opcoes = ttk.Frame(self.root, padding=(12, 0, 12, 8))
         opcoes.pack(fill="x")
 
-        ttk.Label(opcoes, text="Atualizar a cada:").pack(side="left")
-        self.intervalo = tk.IntVar(value=2)
-        ttk.Scale(opcoes, from_=1, to=5, variable=self.intervalo, orient="horizontal", length=110).pack(side="left", padx=6)
-        self.lbl_intervalo = ttk.Label(opcoes, text="2s")
-        self.lbl_intervalo.pack(side="left")
-        self.intervalo.trace_add("write", lambda *a: (self.lbl_intervalo.config(text=f"{self.intervalo.get()}s"),
-                                                       logger.debug("Intervalo alterado para %ss", self.intervalo.get())))
+        ttk.Label(opcoes, text="Traduzir para:").pack(side="left")
+        idiomas = GoogleTranslator(source="en", target="pt").get_supported_languages(as_dict=True)
+        self.idiomas_codigos = {nome.title(): codigo for nome, codigo in idiomas.items()}
+        self.combo_idioma = ttk.Combobox(opcoes, state="readonly", width=18, values=sorted(self.idiomas_codigos))
+        self.combo_idioma.set("Portuguese")
+        self.combo_idioma.pack(side="left", padx=6)
+        self.combo_idioma.bind("<<ComboboxSelected>>", self._alterar_idioma)
 
         self.sempre_no_topo = tk.BooleanVar(value=True)
         ttk.Checkbutton(
@@ -474,13 +486,13 @@ class TradutorDeTela:
 
         # Status / região
         self.lbl_status = ttk.Label(
-            self.root, text="● Parado  •  Região: tela inteira", padding=(12, 0, 12, 6),
+            self.root, text="● Parado • Selecione a janela do jogo", padding=(12, 0, 12, 6),
             font=("Segoe UI", 9), foreground="#666",
         )
         self.lbl_status.pack(fill="x")
 
         # Tradução
-        ttk.Label(self.root, text="Tradução (PT-BR):", padding=(12, 0, 12, 2), font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(self.root, text="Tradução:", padding=(12, 0, 12, 2), font=("Segoe UI", 10, "bold")).pack(anchor="w")
         self.txt_traducao = scrolledtext.ScrolledText(
             self.root, height=12, wrap="word", font=("Segoe UI", 13),
             bg="#0f172a", fg="white", insertbackground="white",
@@ -600,6 +612,41 @@ class TradutorDeTela:
             messagebox.showinfo("Diagnóstico pronto", f"Arquivo gerado em:\n{caminho}")
 
     # ---------------- Ações ----------------
+    def selecionar_janela(self):
+        user32 = ctypes.windll.user32
+        janelas = []
+        callback = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def enumerar(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                tamanho = user32.GetWindowTextLengthW(hwnd)
+                if tamanho:
+                    titulo = ctypes.create_unicode_buffer(tamanho + 1)
+                    user32.GetWindowTextW(hwnd, titulo, tamanho + 1)
+                    if titulo.value and titulo.value != self.root.title():
+                        janelas.append((titulo.value, hwnd))
+            return True
+        user32.EnumWindows(callback(enumerar), 0)
+        if not janelas:
+            messagebox.showwarning("Janela não encontrada", "Abra o jogo e tente novamente.")
+            return
+        escolha = tk.Toplevel(self.root); escolha.title("Selecione a visual novel")
+        combo = ttk.Combobox(escolha, state="readonly", width=50, values=[t for t, _ in janelas]); combo.pack(padx=12,pady=12)
+        combo.current(0)
+        def confirmar():
+            self.titulo_janela, self.janela_alvo = janelas[combo.current()]
+            self.lbl_status.config(text=f"Janela: {self.titulo_janela}")
+            escolha.destroy()
+        ttk.Button(escolha, text="Selecionar", command=confirmar).pack(pady=(0,12))
+
+    def _alterar_idioma(self, _evento=None):
+        nome = self.combo_idioma.get()
+        codigo = self.idiomas_codigos.get(nome)
+        if codigo:
+            self.tradutor = GoogleTranslator(source="en", target=codigo)
+            try: self.tradutor_fallback = MyMemoryTranslator(source="en", target=codigo)
+            except Exception: self.tradutor_fallback = None
+            self.cache_traducao.clear(); self._reset_estado_traducao()
+
     def selecionar_area(self):
         logger.info("Usuário pediu para selecionar área")
         estava_rodando = self.rodando
@@ -609,6 +656,11 @@ class TradutorDeTela:
 
     def _ao_escolher_area(self, regiao):
         self.regiao = regiao
+        if self.janela_alvo:
+            rect = wintypes.RECT()
+            ctypes.windll.user32.GetWindowRect(self.janela_alvo, ctypes.byref(rect))
+            self.regiao_relativa = (regiao["left"] - rect.left, regiao["top"] - rect.top,
+                                    regiao["width"], regiao["height"])
         self.lbl_status.config(
             text=f"● Parado  •  Região: {regiao['width']}×{regiao['height']} em ({regiao['left']}, {regiao['top']})"
         )
@@ -628,8 +680,11 @@ class TradutorDeTela:
     def iniciar(self):
         if self.rodando:
             return
-        logger.info("Iniciar pedido | região=%s | intervalo=%ss",
-                    self.regiao if self.regiao else "tela inteira", self.intervalo.get())
+        if not self.janela_alvo or not ctypes.windll.user32.IsWindow(self.janela_alvo):
+            messagebox.showwarning("Selecione o jogo", "Selecione a janela da visual novel antes de iniciar.")
+            return
+        logger.info("Iniciar pedido | janela=%s | região=%s",
+                    self.titulo_janela, self.regiao or "janela inteira")
         # Checa o Tesseract antes de começar
         try:
             versao = pytesseract.get_tesseract_version()
@@ -656,7 +711,11 @@ class TradutorDeTela:
         self._reset_estado_traducao()
         self.btn_iniciar.config(state="disabled")
         self.btn_parar.config(state="normal")
-        self.lbl_status.config(text="● Traduzindo em tempo real…")
+        self.lbl_status.config(text="● Aguardando espaço ou clique no jogo…")
+        self.evento_input.clear()
+        self.listener_teclado = keyboard.Listener(on_press=self._tecla)
+        self.listener_mouse = mouse.Listener(on_click=self._clique)
+        self.listener_teclado.start(); self.listener_mouse.start()
         self.thread = threading.Thread(target=self._loop, daemon=True, name="LoopTraducao")
         self.thread.start()
         logger.info("Loop de tradução iniciado")
@@ -665,11 +724,29 @@ class TradutorDeTela:
         if not self.rodando:
             return
         self.rodando = False
+        self.evento_input.set()
+        for listener in (self.listener_teclado, self.listener_mouse):
+            if listener:
+                listener.stop()
         self.btn_iniciar.config(state="normal")
         self.btn_parar.config(state="disabled")
         regiao_txt = "tela inteira" if self.regiao is None else f"{self.regiao['width']}×{self.regiao['height']}"
         self.lbl_status.config(text=f"● Parado  •  Região: {regiao_txt}")
         logger.info("Tradução pausada | ciclos=%d | erros seguidos=%d", self.ciclos, self.erros_seguidos)
+
+    def _tecla(self, tecla):
+        if tecla == keyboard.Key.space and ctypes.windll.user32.GetForegroundWindow() == self.janela_alvo:
+            self._registrar_input()
+
+    def _clique(self, x, y, botao, pressionado):
+        if not pressionado or botao != mouse.Button.left: return
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(self.janela_alvo, ctypes.byref(rect)) and rect.left <= x < rect.right and rect.top <= y < rect.bottom:
+            self._registrar_input()
+
+    def _registrar_input(self):
+        self.prazo_captura = time.time() + 2
+        self.evento_input.set()
 
     def copiar_traducao(self):
         texto = self.txt_traducao.get("1.0", "end-1c")
@@ -690,7 +767,16 @@ class TradutorDeTela:
     def _capturar(self):
         try:
             with mss.mss() as sct:
-                monitor = self.regiao if self.regiao else sct.monitors[1]
+                rect = wintypes.RECT()
+                if not ctypes.windll.user32.GetWindowRect(self.janela_alvo, ctypes.byref(rect)):
+                    raise RuntimeError("Não foi possível obter a posição da janela do jogo")
+                if self.regiao_relativa:
+                    dx, dy, largura, altura = self.regiao_relativa
+                    monitor = {"left": rect.left + dx, "top": rect.top + dy,
+                               "width": largura, "height": altura}
+                else:
+                    monitor = {"left": rect.left, "top": rect.top,
+                               "width": rect.right-rect.left, "height": rect.bottom-rect.top}
                 captura = sct.grab(monitor)
                 imagem = Image.frombytes("RGB", captura.size, captura.bgra, "raw", "BGRX")
                 logger.debug("Captura OK: %sx%s | região=%s", captura.width, captura.height, monitor)
@@ -856,55 +942,34 @@ class TradutorDeTela:
     def _loop(self):
         logger.info("Loop iniciado")
         while self.rodando:
-            inicio_ciclo = time.time()
+            self.evento_input.wait()
+            if not self.rodando: break
+            while self.rodando and time.time() < self.prazo_captura:
+                self.evento_input.clear()
+                self.evento_input.wait(max(0.05, self.prazo_captura-time.time()))
+            if not self.rodando: break
+            self.evento_input.clear()
             try:
                 imagem = self._capturar()
                 texto = self._ocr(imagem)
-
                 if texto and len(texto) > 2:
                     norm = _normalizar_para_comparar(texto)
-                    # Já traduzido com sucesso? Não pede de novo.
                     if norm and norm == _normalizar_para_comparar(self.ultimo_texto):
                         logger.debug("Texto igual ao último traduzido — sem novo pedido")
                     elif parecido(texto, self.ultimo_texto):
                         logger.debug("Texto parecido com o último traduzido — sem novo pedido")
                     else:
-                        # Porta de estabilidade: o OCR varia 1-2 letras
-                        # a cada captura. Só traduz quando o MESMO texto
-                        # normalizado aparece em 2 ciclos seguidos.
-                        # Sem isso, a mesma tela gerava um pedido a cada 2 s.
-                        if norm != self.texto_pendente_norm:
-                            self.texto_pendente = texto
-                            self.texto_pendente_norm = norm
-                            self.vezes_pendente = 1
-                            logger.debug("Texto novo, aguardando confirmar no próximo ciclo: %r", texto[:80])
+                        traducao = self._traduzir(texto)
+                        if traducao is None:
+                            restante = max(0, int(self.backoff_ate - time.time()))
+                            self._set_status(f"⚠ Tradução indisponível — tentando novamente em {restante}s")
                         else:
-                            self.vezes_pendente += 1
-                            if self.vezes_pendente < 2:
-                                logger.debug("Texto pendente visto %dx — aguardando estabilidade", self.vezes_pendente)
-                            else:
-                                traducao = self._traduzir(texto)
-                                if traducao is None:
-                                    # Falha de tradução NÃO é erro de loop
-                                    # e NÃO mostra o inglês como PT-BR.
-                                    # Mantém o texto pendente para tentar
-                                    # de novo quando o backoff passar.
-                                    restante = max(0, int(self.backoff_ate - time.time()))
-                                    self._set_status(
-                                        f"⚠ Tradução indisponível no momento "
-                                        f"(Google limitou / sem internet) — tentando de novo em {restante}s…"
-                                    )
-                                    logger.warning("Ciclo %d: tradução adiada, texto mantido pendente", self.ciclos + 1)
-                                else:
-                                    self.ultimo_texto = texto
-                                    self.texto_pendente = ""
-                                    self.texto_pendente_norm = ""
-                                    self.vezes_pendente = 0
-                                    self._mostrar(texto, traducao)
-                                    self._set_status("● Traduzindo em tempo real…")
-                                    logger.info("Ciclo %d: traduzido via %s (%d caracteres)",
-                                                self.ciclos + 1, self.ultimo_provedor, len(texto))
-
+                            self.ultimo_texto = texto
+                            self._mostrar(texto, traducao)
+                            self._set_status("● Aguardando espaço ou clique no jogo…")
+                            logger.info("Ciclo %d: traduzido via %s (%d caracteres)", self.ciclos + 1, self.ultimo_provedor, len(texto))
+                else:
+                    logger.debug("OCR não encontrou diálogo após input")
                 self.erros_seguidos = 0
                 self.ciclos += 1
             except Exception as e:
@@ -920,9 +985,6 @@ class TradutorDeTela:
                     gerar_diagnostico(self)
                     self.root.after(0, lambda: self._parar_por_erro())
                     break
-            duracao = time.time() - inicio_ciclo
-            espera = max(0.2, max(1, self.intervalo.get()) - duracao)
-            time.sleep(espera)
         logger.info("Loop encerrado | ciclos=%d", self.ciclos)
 
     def _parar_por_erro(self):

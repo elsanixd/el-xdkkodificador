@@ -1,12 +1,12 @@
 # Tradutor de Tela — Inglês → Português Brasileiro em tempo real
 
-Um aplicativo para **Windows 10 / 11** que lê o texto em inglês que aparece na sua tela e mostra a tradução em português numa janela separada, em tempo real.
+Um aplicativo para **Windows 10 / 11** que lê diálogos de visual novels e mostra a tradução numa janela separada.
 
 Ideal para ler jogos, vídeos, sites, PDFs, programas e qualquer coisa que apareça na tela — sem precisar copiar e colar no tradutor.
 
 ## Como funciona
 
-1. **Captura** a região da tela que você escolher (ou a tela inteira)
+1. **Monitora** a janela do jogo selecionada e captura a área do diálogo
 2. **Lê o texto** em inglês com OCR (Tesseract)
 3. **Traduz** para PT-BR com o Google Tradutor
 4. **Mostra** a tradução numa janela separada, sempre por cima das outras
@@ -31,10 +31,10 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 2. Clique duas vezes em **`instalar_e_rodar.bat`**.
    Ele instala as dependências sozinho e abre o aplicativo.
 3. No aplicativo:
-   - Clique em **🖱 Selecionar área** e arraste o mouse sobre a parte da tela que tem o texto em inglês — por exemplo, a legenda de um vídeo ou a janela de um jogo.
-   - Ou clique em **🖥 Tela inteira** para traduzir tudo.
-   - Clique em **▶ Iniciar**.
-4. A tradução aparece na janela, atualizando sozinha a cada 2 segundos (você pode mudar o intervalo com o controle deslizante).
+   - Abra o jogo e clique em **Selecionar janela**.
+   - Opcionalmente, use **Área do diálogo** para limitar o OCR à caixa de texto.
+   - Escolha o idioma de destino e clique em **Iniciar**.
+4. Pressione **Espaço** com o jogo ativo ou clique dentro da janela do jogo. O app espera 2 segundos após o último input e então lê e traduz o diálogo.
 5. Use **📋 Copiar tradução** para colar o texto onde quiser.
 
 ## Como gerar o .exe
@@ -66,6 +66,7 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 - `Pillow` — processamento da imagem para o OCR
 - `pytesseract` — leitura de texto (OCR)
 - `deep-translator` — tradução via Google Tradutor (precisa de internet)
+- `pynput` — detecção de espaço e cliques
 
 ## Logs — como achar um erro
 
@@ -103,4 +104,4 @@ Agora ele faz 1 pedido em lote por texto, só traduz texto estável em 2 ciclos 
 Se aparecer essa mensagem, é só esperar o backoff passar — não precisa reiniciar. Se ela ficar por minutos, veja o log: pode ser internet ou bloqueio prolongado do Google naquele IP.
 
 **O app traduz devagar**
-Aumente o intervalo para 3–5 segundos ou selecione uma área menor.
+Selecione apenas a caixa de diálogo para reduzir o tempo de OCR. A leitura começa 2 segundos após o último espaço/clique elegível.
