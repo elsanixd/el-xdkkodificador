@@ -6,9 +6,9 @@ Ideal para ler jogos, vídeos, sites, PDFs, programas e qualquer coisa que apare
 
 ## Como funciona
 
-1. **Monitora** a janela do jogo selecionada e captura a área do diálogo
+1. **Monitora** a janela do jogo selecionada quando você inicia o monitoramento
 2. **Lê o texto** em inglês com OCR (Tesseract)
-3. Você clica em **✨ XDKKodificar** — aí ele **traduz** para PT-BR, com 1 pedido só
+3. Um input do jogo, ou o botão **✨ Traduzir agora**, inicia uma captura e tradução
 4. **Mostra** a tradução numa janela separada, sempre por cima das outras
 
 ## O que você precisa instalar antes
@@ -33,8 +33,8 @@ Na instalação, marque a opção de adicionar ao PATH. Depois, reinicie o aplic
 3. No aplicativo:
    - Abra o jogo e clique em **Selecionar janela**.
    - Opcionalmente, use **Área do diálogo** para limitar o OCR à caixa de texto.
-   - Escolha o idioma de destino e clique em **Iniciar**.
-4. Pressione **Espaço** com o jogo ativo ou clique dentro da janela do jogo. O app espera 2 segundos após o último input e então lê e traduz o diálogo.
+   - Clique em **▶ Monitorar** para habilitar os inputs, ou use **✨ Traduzir agora** para uma leitura manual.
+4. Durante o monitoramento, pressione **Espaço** com o jogo ativo ou clique dentro da janela do jogo. O app espera 2 segundos após o último input e então lê e traduz o diálogo.
 5. Use **📋 Copiar tradução** para colar o texto onde quiser.
 
 ## Como gerar o .exe
